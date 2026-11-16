@@ -10,7 +10,7 @@ const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 if (manifest.name !== 'bottle-server-for-cortico-world' || !/^\d+\.\d+\.\d+$/.test(manifest.version)) throw Error('Unexpected server manifest');
 if (process.env.GITHUB_REF_NAME && process.env.GITHUB_REF_NAME !== 'v' + manifest.version) throw Error('Tag and package version differ');
 const output = resolve(root, 'release');
-mkdirSync(output, { recursive: true });
+if (process.argv.slice(2).some(arg => arg !== '--check-only')) throw Error('Unknown packaging argument');
 const files = [];
 function collect(path) {
   const full = join(root, path), stat = lstatSync(full);
@@ -19,19 +19,24 @@ function collect(path) {
     for (const name of readdirSync(full).sort()) collect(path + '/' + name);
     return;
   }
-  const allowed = /^(?:server\/[a-z][a-zA-Z0-9-]*\.ts|server\/public\/index\.html|shared\/[a-z][a-zA-Z0-9-]*\.ts|deploy\/(?:README\.md|[a-z][a-z0-9-]*\.(?:sh|service|timer)))$/;
+  const allowed = /^(?:server\/[a-z][a-zA-Z0-9-]*\.ts|server\/public\/index\.html|shared\/[a-z][a-zA-Z0-9-]*\.ts|deploy\/(?:README\.md|MIGRATION-1\.0\.0\.md|[a-z][a-z0-9-]*\.(?:sh|service|timer|caddy)))$/;
   if (!stat.isFile() || !allowed.test(path)) throw Error('Unexpected deployment file: ' + path);
   files.push(path);
 }
 for (const folder of ['server', 'shared', 'deploy']) collect(folder);
-for (const file of ['package.json', 'README.md', 'SECURITY.md', 'LICENSE']) {
+for (const file of ['package.json', 'README.md', 'SECURITY.md', 'CHANGELOG.md', 'LICENSE']) {
   if (!lstatSync(join(root, file)).isFile()) throw Error('Missing deployment file: ' + file);
   files.push(file);
 }
 files.sort();
-for (const file of ['server/main.ts','server/app.ts','server/db.ts','shared/contract.ts','shared/stationery.ts','deploy/bottle-backup.sh']) {
+for (const file of ['server/main.ts','server/app.ts','server/db.ts','server/database.ts','server/deadlines.ts','server/records.ts','server/sqlite.ts','server/storage-cli.ts','server/metrics.ts','shared/contract.ts','shared/stationery.ts','deploy/bottle-backup.sh','deploy/reading-pages.caddy','deploy/MIGRATION-1.0.0.md']) {
   if (!files.includes(file)) throw Error('Missing runtime file: ' + file);
 }
+if (process.argv.includes('--check-only')) {
+  console.log(JSON.stringify({ name:manifest.name, version:manifest.version, files:files.length, archiveCreated:false }));
+  process.exit(0);
+}
+mkdirSync(output, { recursive: true });
 function tar(args) {
   const result = spawnSync('tar', args, { cwd: root, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
   if (result.error || result.status !== 0) throw Error(result.error?.message ?? result.stderr.toString());

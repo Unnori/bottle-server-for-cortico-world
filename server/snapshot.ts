@@ -18,7 +18,7 @@ import { appendStatsLine, applyBlinding, collectRealStats, writePublicStats } fr
 import { dayIn } from './app.ts';
 
 function main(): void {
-  const dataFile = resolve(process.env.BOTTLE_DATA ?? 'data/bottle.json');
+  const dataFile = resolve(process.env.BOTTLE_DATA ?? 'data/bottle.sqlite');
   const seedsDir = resolve(process.env.BOTTLE_SEEDS_DIR ?? 'seeds');
   const ledgerPath = resolve(
     process.env.BOTTLE_LEDGER ?? `${seedsDir}/almanac/ledger.json`,
@@ -30,7 +30,7 @@ function main(): void {
   const at = Date.now();
 
   // 只读：看一眼盘上的真实状态，不碰它
-  const db = Db.readRaw(existsSync(dataFile) ? dataFile : null);
+  const db = Db.readRaw(dataFile);
 
   // 种子只用来读计数，所以不启动 fs.watch —— 一个 CLI 不该留下监听器
   const seeds = new SeedStore({ dir: existsSync(seedsDir) ? seedsDir : null });

@@ -18,7 +18,7 @@ RestartSec=5s
 Environment=NODE_ENV=production
 Environment=HOST=0.0.0.0
 Environment=PORT=8787
-Environment=BOTTLE_DATA=/srv/bottle/data/bottle.json
+Environment=BOTTLE_DATA=/srv/bottle/data/bottle.sqlite
 Environment=BOTTLE_SEEDS_DIR=/srv/bottle/seeds
 Environment=BOTTLE_TZ=Asia/Hong_Kong
 

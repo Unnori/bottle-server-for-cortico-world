@@ -87,6 +87,7 @@ export interface Tuning {
    *
    * `slotMax` 不会超过 `seedsPerDay`——上限仍然由它兜着。
    */
+  seedMailMinIntervalMinutes: number;
   seedSlotsMin: number;
   seedSlotsMax: number;
   /**
@@ -166,6 +167,7 @@ export const DEFAULT_TUNING: Tuning = {
   ipWindowMin: 60,
   // 与 shared/contract.ts 的 REPLY_WINDOW_HOURS 保持一致；以这里为准（可热载）
   replyWindowHours: 72,
+  seedMailMinIntervalMinutes: 60,
   seedSlotsMin: 3,
   seedSlotsMax: 4,
   seedDailyChance: 1,
@@ -190,11 +192,23 @@ export function makeTuningReader(
   let stamp = -1;
   let checkedAt = 0;
 
+  // File contents may be cached; their deadlines must still advance with wall time.
+  // Replace expired values instead of mutating a snapshot already held by a caller.
+  const currentAt = (wall: number): Tuning => {
+    const tide = cached.tideOut;
+    if ((tide.blockThrow || tide.blockReply) && !(Date.parse(tide.until) > wall)) {
+      cached = { ...cached, tideOut: { ...tide, blockThrow: false, blockReply: false } };
+    }
+    if (cached.announcement && !(Date.parse(cached.announcement.showUntil) > wall)) {
+      cached = { ...cached, announcement: null };
+    }
+    return cached;
+  };
+
   return {
     current(): Tuning {
-      if (!file) return cached;
       const wall = Date.now();
-      if (wall - checkedAt < MTIME_CACHE_MS) return cached;
+      if (!file || wall - checkedAt < MTIME_CACHE_MS) return currentAt(wall);
       checkedAt = wall;
       try {
         const mtime = statSync(file).mtimeMs;
@@ -205,7 +219,7 @@ export function makeTuningReader(
       } catch {
         // 文件被删掉了：沿用上一次读到的值，不退回默认（那会让参数突然跳变）
       }
-      return cached;
+      return currentAt(wall);
     },
   };
 }
@@ -243,6 +257,7 @@ function readOnce(file: string | null, env: NodeJS.ProcessEnv): Tuning {
       DEFAULT_TUNING.replyWindowHours,
       1,
     ),
+    seedMailMinIntervalMinutes: pickInt(raw.seedMailMinIntervalMinutes, DEFAULT_TUNING.seedMailMinIntervalMinutes, 1),
     seedSlotsMin: pickInt(raw.seedSlotsMin, DEFAULT_TUNING.seedSlotsMin, 0),
     seedSlotsMax: pickInt(raw.seedSlotsMax, DEFAULT_TUNING.seedSlotsMax, 0),
     seedDailyChance: pickChance(raw.seedDailyChance, DEFAULT_TUNING.seedDailyChance),

@@ -6,6 +6,7 @@
  *   2. 给大屏的那份公开数字里，不能出现任何真数
  */
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { migrateDatabase } from '../server/storage-cli.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -255,13 +256,16 @@ describe('只读打开：统计绝不能动手', () => {
       'utf8',
     );
 
-    const db = Db.open(file);
+    const sqlite=join(dir,'bottle.sqlite');
+    migrateDatabase(file,sqlite);
+    const db = Db.open(sqlite);
 
     expect(db.letters[0]!.state).toBe('archived');
     expect(db.letters[0]!.archivedReason).toBe('tsunami');
     expect(db.tsunami.count).toBe(1);
-    const onDisk = JSON.parse(readFileSync(file, 'utf8')) as { letters: Array<{ state: string }> };
+    const onDisk = Db.readRaw(sqlite);
     expect(onDisk.letters[0]!.state).toBe('archived');
+    db.close();
 
     rmSync(dir, { recursive: true, force: true });
   });

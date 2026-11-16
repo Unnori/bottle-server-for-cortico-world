@@ -1,0 +1,44 @@
+# Insert inside the existing site after /style/* and before the fallback handle.
+# Bare /notes remains an API unless an unauthenticated GET/HEAD explicitly asks for HTML.
+# Temporary, uncacheable redirects avoid a cached page redirect affecting later API calls.
+@bottle_guide_bare {
+    method GET HEAD
+    path /guide
+}
+handle @bottle_guide_bare {
+    route {
+        header Cache-Control "no-store"
+        rewrite * /guide/
+        redir {uri} 302
+    }
+}
+
+@bottle_notes_page_bare {
+    method GET HEAD
+    path /notes
+    header Accept *text/html*
+    header !Authorization
+}
+handle @bottle_notes_page_bare {
+    route {
+        header Cache-Control "no-store"
+        header Vary "Accept, Authorization"
+        rewrite * /notes/
+        redir {uri} 302
+    }
+}
+
+# Static handlers must retain the slash: never replace /notes/* with /notes*.
+handle /guide/* {
+    root * /srv/bottle-www
+    file_server {
+        hide .git
+    }
+}
+
+handle /notes/* {
+    root * /srv/bottle-www
+    file_server {
+        hide .git
+    }
+}

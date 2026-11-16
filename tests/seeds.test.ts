@@ -341,7 +341,8 @@ describe('种子瓶 · 海啸之后', () => {
     const dataFile = join(h.dir, '..', 'bottle.json');
 
     // 第一个进程：见过这一封
-    const api1 = createApi(Db.open(dataFile), {
+    const db1=Db.open(dataFile);
+    const api1 = createApi(db1, {
       seeds: h.seeds,
       now: () => h.clock.t,
       timeZone: 'Asia/Shanghai',
@@ -353,9 +354,11 @@ describe('种子瓶 · 海啸之后', () => {
     const token1 = (reg1.body as { token: string }).token;
     const caught1 = api1.handle({ method: 'POST', path: '/catch', token: token1, ip: '1.1.1.1', body: {} });
     expect((caught1.body as CatchRes).empty).toBe(false);
+    db1.close();
 
     // 第二个进程：同一个数据文件，同一个种子目录
-    const api2 = createApi(Db.open(dataFile), {
+    const db2=Db.open(dataFile);
+    const api2 = createApi(db2, {
       seeds: h.seeds,
       now: () => h.clock.t,
       timeZone: 'Asia/Shanghai',
@@ -367,5 +370,6 @@ describe('种子瓶 · 海啸之后', () => {
     expect((caught2.body as CatchRes).empty).toBe(true);
     // 正文还在文件里（海啸淹不掉）
     expect(h.seeds.get('seed_a')?.body).toContain('海啸');
+    db2.close();
   });
 });

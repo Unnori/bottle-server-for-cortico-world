@@ -4,6 +4,14 @@ node_modules/
 # 运行时数据：这里面有真实用户的化名与计数，永远不要提交
 data/
 *.json.tmp
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.writer.lock
+bottle-metrics.json
+.env
+.env.*
+!.env.example
 
 # 每日快照生成的公开数字，不提交（它在服务器上由 snapshot 脚本生成）
 server/public/stats.json

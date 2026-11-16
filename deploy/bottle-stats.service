@@ -10,7 +10,7 @@ Group=bottle
 WorkingDirectory=/srv/bottle/app
 
 Environment=NODE_ENV=production
-Environment=BOTTLE_DATA=/srv/bottle/data/bottle.json
+Environment=BOTTLE_DATA=/srv/bottle/data/bottle.sqlite
 Environment=BOTTLE_SEEDS_DIR=/srv/bottle/seeds
 Environment=BOTTLE_LEDGER=/srv/bottle/seeds/almanac/ledger.json
 Environment=BOTTLE_STATS_JSONL=/srv/bottle/data/stats.jsonl

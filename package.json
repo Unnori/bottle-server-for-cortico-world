@@ -1,8 +1,8 @@
 {
   "name": "bottle-server-for-cortico-world",
-  "version": "0.9.0",
+  "version": "1.0.0",
   "type": "module",
-  "description": "漂流瓶的转发服务端：正文只在内存，磁盘上不存任何明文。",
+  "description": "Private bottle relay: transactional SQLite metadata; letter text remains in memory.",
   "keywords": [
     "cortico-world",
     "bottle",
@@ -16,7 +16,8 @@
   "scripts": {
     "server": "tsx server/main.ts",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "storage": "tsx server/storage-cli.ts"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",

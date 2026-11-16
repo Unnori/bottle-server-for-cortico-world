@@ -11,6 +11,8 @@
  */
 import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { Metrics } from './metrics.ts';
+import { performance } from 'node:perf_hooks';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { agoText } from '../shared/ago.ts';
@@ -195,8 +197,8 @@ function sendStatsJson(res: ServerResponse, headOnly = false): void {
     const tide = sea.tide.state === '平' ? '潮水很稳' : `${sea.tide.state}潮`;
     const waves =
       t.count === 0
-        ? '这片海还没有起过浪。'
-        : `这片海经历过 ${t.count} 次浪，最近一次是${agoText(at - (t.lastAt ?? at))}，一共拍碎了 ${t.totalLost} 个瓶子。`;
+        ? '这片海还没有记录到损失瓶子的浪。'
+        : `这片海记录过 ${t.count} 次损失瓶子的浪，最近一次有损失的是${agoText(at - (t.lastAt ?? at))}，累计有 ${t.totalLost} 个海面上的瓶子被浪带走。`;
     // 活动位：每次渲染都重读 tuning，所以改配置 5 秒生效，不用重启。
     const campaign = renderCampaign(tuning.campaignLink, tuning.campaignText);
     return (
@@ -275,6 +277,8 @@ export function createBottleServer(opts: BottleServerOptions): BottleServer {
       tuning,
   });
 
+  const metrics=new Metrics(db,opts.dataFile?resolve(dirname(opts.dataFile),'bottle-metrics.json'):null);
+
   const server = createServer((req, res) => {
     void (async () => {
       const method = (req.method ?? 'GET').toUpperCase();
@@ -338,7 +342,9 @@ export function createBottleServer(opts: BottleServerOptions): BottleServer {
           return;
         }
 
+        const started=performance.now();
         const result = api.handle({ method, path, token, ip, body });
+        metrics.request(performance.now()-started,result.status);
         send(res, result.status, result.body);
       } catch (error) {
         opts.log?.(`请求处理失败 ${error instanceof Error ? error.name : 'unknown'}`);
@@ -347,7 +353,9 @@ export function createBottleServer(opts: BottleServerOptions): BottleServer {
     })();
   });
 
-  const noteSweep = setInterval(() => { if (db.pruneNotes(Date.now())) db.save(); }, 60_000);
+  const noteSweep = setInterval(() => {
+    try{db.atomic(()=>db.pruneNotes(Date.now()));}catch{opts.log?.('纸条到期清理暂未完成，下次重试。');}
+  }, 60_000);
   noteSweep.unref(); server.once('close', () => clearInterval(noteSweep));
   return {
     api,
@@ -355,11 +363,11 @@ export function createBottleServer(opts: BottleServerOptions): BottleServer {
     seeds,
     server,
     close: () =>
-      new Promise<void>((done) => {
+      new Promise<void>((done,reject) => {
         seeds.stop();
-        db.save();
+        clearInterval(noteSweep);
         server.closeAllConnections?.();
-        server.close(() => done());
+        server.close(() => {void metrics.close().then(()=>{try{db.close();done();}catch(error){reject(error);}},reject);});
       }),
   };
 }
@@ -369,14 +377,14 @@ export async function startBottleServer(
   opts: BottleServerOptions & { port: number; host: string },
 ): Promise<BottleServer & { port: number; host: string }> {
   const built = createBottleServer(opts);
-  await new Promise<void>((resolvePromise, reject) => {
+  try { await new Promise<void>((resolvePromise, reject) => {
     const onError = (error: Error): void => reject(error);
     built.server.once('error', onError);
     built.server.listen(opts.port, opts.host, () => {
       built.server.off('error', onError);
       resolvePromise();
     });
-  });
+  }); } catch(error) { await built.close(); throw error; }
   const address = built.server.address();
   const port = typeof address === 'object' && address ? address.port : opts.port;
   return { ...built, port, host: opts.host };
@@ -396,7 +404,9 @@ function isMain(): boolean {
 async function cli(): Promise<void> {
   const port = Number.parseInt(process.env.PORT ?? '8787', 10);
   const host = process.env.HOST ?? '0.0.0.0';
-  const dataFile = resolve(process.env.BOTTLE_DATA ?? resolve(process.cwd(), 'data', 'bottle.json'));
+  const dataFile = resolve(process.env.BOTTLE_DATA ?? resolve(process.cwd(), 'data', 'bottle.sqlite'));
+  if(!process.env.BOTTLE_DATA && !existsSync(dataFile) && existsSync(resolve(dirname(dataFile),'bottle.json')))
+    throw Error('发现旧 bottle.json，请先用 storage-cli.ts migrate 离线迁移；未创建空海边。');
   /** 种子目录可以挂成 git clone，另由 cron / systemd timer 定时 pull（§13.5）。 */
   const seedsDir = resolve(process.env.BOTTLE_SEEDS_DIR ?? resolve(process.cwd(), 'seeds'));
 

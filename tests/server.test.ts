@@ -17,11 +17,13 @@ interface Harness {
 
 /** 给大部分用例一份宽额度，别让测试在次数上绊倒；额度公式另有专门的用例。 */
 const WIDE: QuotaRules = { sendBase: 50, sendCap: 50, catchBase: 50, catchCap: 50, poolDivisor: 5 };
+let tokenNamespace=0;
 
 function setup(opts: { file?: string | null; rules?: QuotaRules; ipLimit?: number } = {}): Harness {
   const db = Db.open(opts.file ?? null);
   const clock = { t: Date.parse('2026-10-27T00:10:00+08:00') };
   let tokens = 0;
+  const namespace=++tokenNamespace;
   let seed = 7;
   const random = (): number => {
     seed = (seed * 16807) % 2147483647;
@@ -31,7 +33,7 @@ function setup(opts: { file?: string | null; rules?: QuotaRules; ipLimit?: numbe
     now: () => clock.t,
     timeZone: 'Asia/Shanghai',
     random,
-    newToken: () => `tok_${++tokens}`,
+    newToken: () => `tok_${namespace}_${++tokens}`,
     rules: opts.rules ?? WIDE,
     ipLimit: opts.ipLimit ?? 20,
   });
@@ -353,14 +355,18 @@ describe('服务端 · 海啸', () => {
   it('重启之后旧信消失，但不用重新注册', () => {
     const dir = mkdtempSync(join(tmpdir(), 'bottle-server-'));
     const file = join(dir, 'bottle.json');
+    const handles:Db[]=[];
     try {
       const first = setup({ file });
+      handles.push(first.db);
       const a = first.register('machine-a');
       first.call('POST', '/throw', a.token, { body: '这一封活不过重启。' });
       expect(first.db.letters).toHaveLength(1);
+      first.db.close();
 
       // 新进程：同一个数据文件
       const second = setup({ file });
+      handles.push(second.db);
       expect(second.db.bots).toHaveLength(1);
       expect(second.db.letters[0]!.body).toBe('');
       expect(second.db.letters[0]!.state).toBe('archived');
@@ -373,7 +379,9 @@ describe('服务端 · 海啸', () => {
       const b = second.register('machine-b');
       const caught = catchOf(second.call('POST', '/catch', b.token));
       expect(caught.empty).toBe(true);
+      second.db.close();
     } finally {
+      for(const db of handles)db.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

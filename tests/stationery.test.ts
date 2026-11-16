@@ -128,6 +128,7 @@ describe('服务端 · 信纸往返', () => {
       expect(disk).not.toContain('<svg');
       expect(disk).not.toContain('corner-flower');
       expect(h.db.letters.some(letter => letter.stationery)).toBe(true);
+      h.db.close();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
@@ -168,6 +169,7 @@ describe('v2 多图排版的中央服务端链路', () => {
       const disk=readFileSync(file,'utf8');
       for(const text of ['stationery','decorations','rain-cloud','<svg','#fff7e8','#995566'])expect(disk).not.toContain(text);
       expect(h.db.letters[0].stationery).toBeTruthy();expect(h.db.replies[0].stationery).toBeTruthy();
+      h.db.close();
     } finally {rmSync(dir,{recursive:true,force:true});}
   });
 });

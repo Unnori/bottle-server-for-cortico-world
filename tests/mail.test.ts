@@ -53,6 +53,8 @@ function rig(opts: { seedChannel?: 'mail' | 'catch'; tuning?: Partial<Tuning>; s
 
   const tuning: Tuning = {
       ...DEFAULT_TUNING,
+      // Daily quota/dedup fixtures isolate those rules; sync.test covers real spacing.
+      seedMailMinIntervalMinutes:0,
       // 这批测试验证的是「每天能领几封」，不看时刻表：
       // 把槽位拉满一天 + 概率 100%，等价于老行为（额度一到就能领）。
       seedSlotsMin: 24,
@@ -100,6 +102,7 @@ const clock = { t: Date.parse('2026-10-27T23:59:59+08:00') };
   };
 
   const take = (t: string): MailTakeRes => {
+    api.handle({method:'GET',path:'/quota',token:t,ip:'1.1.1.1'});
     const res = api.handle({ method: 'POST', path: '/mail/take', token: t, ip: '1.1.1.1', body: {} });
     expect(res.status).toBe(200);
     return res.body as MailTakeRes;

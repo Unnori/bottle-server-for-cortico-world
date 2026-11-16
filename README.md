@@ -5,6 +5,16 @@
 
 **这个仓库只有服务端。** 客户端是另一个 Cortico World 扩展，不在这里。
 
+## 1.0.0 · SQLite 事务账本与合并同步
+
+2026-11-17：账本改为 SQLite 增量事务，补齐写入失败回滚、坏库拒绝启动、查询索引与私有性能记录。新客户端可通过 `POST /sync` 合并同步，原有接口继续保留。信件/回信正文、标题和装饰仍不落盘；小纸条依旧限期中转，长期备份不保留纸条正文。
+
+**1.0.0 已完成线上实例迁移和部署验收。** 0.9.2 与 1.0.0 客户端均通过隔离 HTTP 兼容验证。自行升级时，旧 `bottle.json` 不能直接给新运行入口使用，必须先在副本演练迁移，维护时停止旧写进程并备份最终账本；新默认路径为 `data/bottle.sqlite`。完整步骤见 [1.0.0 迁移、备份与运维说明](deploy/MIGRATION-1.0.0.md)，通俗更新记录见 [CHANGELOG](CHANGELOG.md)。
+
+使用 Node 内置 `node:sqlite`；除了 Node ≥22.13，还会检查 SQLite 已包含 WAL-reset 修复，建议使用更新后的 LTS 运行时。不要只按 Node 主版本判断可用性。SQLite 驱动仍是同步接口，本版消除全库序列化，但不承诺完全无阻塞或无限容量。
+
+源码检查使用 `pnpm typecheck`、`pnpm test` 和 `node scripts/package-release.mjs --check-only`。测试所需的 HTTP 客户端快照包含在 `tests/fixtures/`，单独克隆本仓库即可运行，无需旁边再放一份客户端仓库。
+
 ---
 
 ## 一句话
@@ -52,7 +62,7 @@ v2 可选 paper/paperColor，单图使用 doodle/customSvg 加 color、placement
 git clone https://github.com/Unnori/bottle-server-for-cortico-world.git
 cd bottle-server-for-cortico-world
 pnpm install
-pnpm server          # 监听 http://127.0.0.1:8787，数据写在 ./data/bottle.json
+pnpm server          # 监听 http://127.0.0.1:8787，数据写在 ./data/bottle.sqlite
 ```
 
 ### 第 2 步：注册两个人，投一封带标记的信
@@ -82,17 +92,21 @@ curl -s "localhost:8787/letter/$LETTER" -H "authorization: Bearer $TOKEN_B" | jq
 ### 第 3 步：看磁盘上到底写了什么
 
 ```bash
-grep -c "PLAINTEXT-CANARY-9f3a" ./data/bottle.json     # → 0
-jq '.letters[0]' ./data/bottle.json                     # body 是空串
+grep -a -c "PLAINTEXT-CANARY-9f3a" ./data/bottle.sqlite*  # 数据文件与 WAL 均不应找到标记
+node --experimental-strip-types server/storage-cli.ts backup \
+  --from ./data/bottle.sqlite --to ./data/verify-backup.json
+jq '.letters[0]' ./data/verify-backup.json                # body 是空串
 ```
 
-**`grep` 出来是 `0`，就是全部证据。** 一封刚寄出、此刻确实躺在服务端里的信，磁盘上没有它的一个字。
+这验证了该标记没有出现在当前数据文件、WAL 和过滤备份中。源码测试还覆盖标题、回信和 SVG；单个标记检查不能代替对全部隐私规则的审查。
 
 ### 第 4 步：重启，看「海啸」
 
 ```bash
 # Ctrl-C 停掉，再 pnpm server
-jq '[.letters[] | {state, archivedReason}]' data/bottle.json
+node --experimental-strip-types server/storage-cli.ts backup \
+  --from ./data/bottle.sqlite --to ./data/verify-backup.json
+jq '[.letters[] | {state, archivedReason}]' data/verify-backup.json
 # 那封信从 floating 变成 archived，archivedReason 是 tsunami ——
 # 它从来没被存过，所以重启之后就再也回不来了
 ```
@@ -261,10 +275,10 @@ jq '[.letters[] | {state, archivedReason}]' data/bottle.json
 ```bash
 node --experimental-strip-types server/main.ts
 # 或者
-PORT=8787 HOST=127.0.0.1 BOTTLE_DATA=./data/bottle.json pnpm server
+PORT=8787 HOST=127.0.0.1 BOTTLE_DATA=./data/bottle.sqlite pnpm server
 ```
 
-生产环境需要 Node 22.13+，TLS 交给反代（Caddy 三行配置）。
+生产环境需要更新过的 Node 22.13+ 和包含修复的 SQLite，具体检查见迁移文档；TLS 交给反代（Caddy 三行配置）。
 
 ---
 

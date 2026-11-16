@@ -1,5 +1,7 @@
 # 部署
 
+**1.0.0 已完成线上实例迁移与部署验收。** 其他旧 JSON 海边升级时，先阅读 [1.0.0 迁移与恢复说明](MIGRATION-1.0.0.md)，在测试副本演练，停服后备份最终账本；不要直接用新版入口打开旧 `bottle.json`。
+
 一台小 VPS 就够。下面的例子按 Debian/Ubuntu + systemd + Caddy 写。
 路径统一用 `/srv/bottle`，你可以换，但记得同步改 unit 文件。
 
@@ -17,9 +19,9 @@ sudo chown -R bottle:bottle /srv/bottle
 ```
 
 需要 **Node 22.13+**。服务端直接跑 TypeScript 源码，靠 `--experimental-strip-types`，
-不需要 tsx、不需要编译步骤。
+不需要 tsx、不需要编译步骤。1.0.0 另要求 Node 捆绑的 SQLite 已包含 WAL-reset 修复，启动会检查；建议使用更新过的 LTS，检查方式见迁移说明。
 
-`backups/` 必须存在：它是备份服务唯一被允许写的地方。
+`backups/` 必须存在；业务备份写到这里，SQLite 引擎还可能在数据目录建立侧文件，表连接仍为只读。
 
 ## 1. 放代码
 
@@ -116,6 +118,14 @@ bottle.example.com {
 
 `HOST=0.0.0.0` 只在有反代、或需要两台机器直连时用；本机验证留 `127.0.0.1`（默认）。
 
+### 教程和碎碎念的静态路由
+
+将 [reading-pages.caddy](reading-pages.caddy) 的完整配置加到已有站点的 `/style/*` 之后、兜底 `handle` 之前。静态根目录是 `/srv/bottle-www`，静态匹配使用 `/guide/*` 和 `/notes/*`，不要扩大成 `/notes*` 或将裸 `/notes` 整体交给静态页；裸 `GET /notes` 仍是现有客户端的小纸条 API。保留受口令保护的大屏、其他资源和 Node 动态首页。
+
+浏览器漏写斜杠时，`GET/HEAD /guide` 自动跳到 `/guide/`；`GET/HEAD /notes` 仅在请求明确接受 HTML、且没有 `Authorization` 时跳到 `/notes/`，不靠 User-Agent 判断。JSON 请求、带鉴权的请求及其他方法继续走 API。使用不缓存的 302，`/notes` 的跳转还带 `Vary: Accept, Authorization`，避免页面跳转被复用到 API；查询参数保留。不能把这个条件跳转改成无条件重定向。
+
+先用临时完整配置执行 `caddy validate --config /tmp/Caddyfile.test --adapter caddyfile`，通过后备份原文件再安装并 `caddy reload`。只重载 Caddy 不需要重启 Node，也不能替代 Node 的 CPU 修复。页面链接应包含结尾斜杠：[使用小册](https://bottle.sqnori.com/guide/)、[海边碎碎念](https://bottle.sqnori.com/notes/)。
+
 ## 6. 热载参数：`tuning.json`
 
 **改数值不该重启。** 重启就是海啸，而海啸会把还漂在海面上的信全拍碎。
@@ -181,7 +191,9 @@ sudo systemctl set-environment BOTTLE_TSUNAMI_REASON="上线 v0.2"
 看记录：
 
 ```bash
-sudo -u bottle cat /srv/bottle/data/bottle.json | jq .tsunami
+sudo -u bottle /usr/local/bin/node --experimental-strip-types /srv/bottle/app/server/storage-cli.ts backup \
+  --from /srv/bottle/data/bottle.sqlite --to /srv/bottle/backups/inspect.json
+jq .tsunami /srv/bottle/backups/inspect.json
 ```
 
 ## 8. 从备份恢复
@@ -196,18 +208,17 @@ sudo systemctl stop bottle-server
 # 2. 挑一份好的
 ls -lh /srv/bottle/backups/
 
-# 3. 换回来（先把坏文件留个痕）
-sudo -u bottle mv /srv/bottle/data/bottle.json /srv/bottle/data/bottle.json.broken
-sudo -u bottle cp /srv/bottle/backups/bottle-<时间戳>.json /srv/bottle/data/bottle.json
+# 3. 将选定过滤备份恢复到一个不存在的新文件；先不要覆盖损坏现场
+sudo -u bottle /usr/local/bin/node --experimental-strip-types /srv/bottle/app/server/storage-cli.ts migrate \
+  --from /srv/bottle/backups/bottle-<时间戳>.json --to /srv/bottle/data/restored.sqlite
+# 核对后在 systemd 配置中将 BOTTLE_DATA 指向 restored.sqlite，并 daemon-reload
 
 # 4. 起来
 sudo systemctl start bottle-server
 curl -s http://127.0.0.1:8787/health | jq
 ```
 
-**为什么备份是必需的**：`Db.load()` 解析失败时会**当空库处理**，那会清空 `bots` 表——
-所有人的 token 都认不出来，客户端收到 401 会重新注册，于是**所有人变成新人**。
-海啸只丢「还漂着的信」，文件损坏丢的是「你是谁」。
+**旧版问题已修复：**1.0.0 遇到损坏或不支持的库会拒绝启动，保留文件，不再按空库继续。备份仍是恢复身份、额度和历史的必要手段；正文只在内存，恢复元数据不能恢复海啸带走的原文。不要直接复制在线 SQLite，也不要手动删除其 WAL/SHM。完整检查和回退步骤见迁移说明。
 
 ## 9. 不要做的事
 
