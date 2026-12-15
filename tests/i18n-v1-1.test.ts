@@ -394,6 +394,7 @@ describe('v1.1 运维多语种内容（种子/公告/退潮）与注册化名不
     const clock = Date.parse('2026-11-01T23:55:00+08:00');
     const api = createApi(db, {
       now: () => clock,
+      timeZone: 'Asia/Shanghai',
       seeds: store,
       seedChannel: 'mail',
       tuning: {
