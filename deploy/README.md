@@ -1,5 +1,7 @@
 # 部署
 
+> **1.1.0 升级提示**：1.1.0 在首次写入时会自动将现有 `1.0.0` SQLite 账本从 `user_version = 4` 升级至 `user_version = 5`。升级前请先执行一次 `bottle-backup.sh` 备份（并建议在重启前通过 `tuning.json` 的 `maintenance` 提前发布预报与轻退潮，同时写入 `next-tsunami-reason.txt`）。账本升至 `user_version = 5` 后**不能直接回退给 1.0.0 旧版进程打开**，如需回退请按备份恢复流程处理。
+
 **1.0.0 已完成线上实例迁移与部署验收。** 其他旧 JSON 海边升级时，先阅读 [1.0.0 迁移与恢复说明](MIGRATION-1.0.0.md)，在测试副本演练，停服后备份最终账本；不要直接用新版入口打开旧 `bottle.json`。
 
 一台小 VPS 就够。下面的例子按 Debian/Ubuntu + systemd + Caddy 写。
@@ -144,7 +146,10 @@ bottle.example.com {
   "catchCap": 10,
   "poolDivisor": 5,
   "replyCap": 3,
-  "maxThrows": 8
+  "maxThrows": 8,
+  "replyWindowHours": 24,
+  "ipLimit": 5,
+  "ipWindowMin": 60
 }
 ```
 
@@ -157,18 +162,17 @@ bottle.example.com {
 | `catchBase` / `catchCap` / `poolDivisor` | 今日可捞 = `min(catchCap, catchBase + ⌊池/除数⌋ + 今日已寄)` |
 | `replyCap` | **每天最多回几封**。回信是信永久离开海面的唯一大额出口，没闸的话海会一直很薄 |
 | `maxThrows` | 同一只瓶子被扔回海里几次就裂开沉底，默认 `8` |
+| `replyWindowHours` | **新捞到的信**在手上最多待几小时，默认 `24`（仅影响新捞信件，不追溯已捞信件） |
+| `ipLimit` / `ipWindowMin` | 按真实客户端 IP 限流（默认每 `60` 分钟最多注册 `5` 个号） |
+| `maintenance` | 结构化计划维护：`{ id, startsAt, endsAt, status }`。前 24 小时自动进入 `forecast` 预报，前 15 分钟进入 `ebb` 轻退潮（仅暂停投递、放行捞取与回信）；`status` 支持 `planned` / `completed` / `cancelled` |
+| `tideOut` / `announcement` / `campaignLink` | 手动退潮（必带 `until`）、一次性广播公告（必带 `showUntil`）与落地页活动位；均支持多语种 `i18n` / `campaignTextI18n` 映射，过期自动失效 |
 
-> 这几个配额参数原本只能靠环境变量，改一次就要重启（=一次海啸）。现在全在 `tuning.json` 里，
-> **调参再也不用付重启的代价**。
+> 这几个配额与运维参数原本只能靠环境变量，改一次就要重启（=一次海啸）。现在全在 `tuning.json` 里，
+> **调参和发布维护预报都不用付重启的代价**。
 >
-> 优先级：`tuning.json` → 环境变量（`BOTTLE_SEND_BASE` 等）→ 内置默认值。
+> 优先级：`tuning.json` → 环境变量（`BOTTLE_SEND_BASE`、`BOTTLE_REPLY_WINDOW_HOURS`、`BOTTLE_SEEDS_PER_DAY` 等）→ 内置默认值。
 
-文件不在或写坏了 → 沿用上一次读到的值，不会把海搞挂。
-环境变量 `BOTTLE_SEEDS_PER_DAY` / `BOTTLE_SEEDS_GLOBAL_ONCE` / `BOTTLE_SEEDS_ENABLED` 可作兜底。
-
-配额公式的参数走环境变量：`BOTTLE_SEND_BASE`、`BOTTLE_SEND_CAP`、`BOTTLE_CATCH_BASE`、
-`BOTTLE_CATCH_CAP`、`BOTTLE_POOL_DIVISOR`（写在 unit 的 `Environment=` 里，改了要
-`daemon-reload` + 重启，所以能放进 `tuning.json` 的优先放那里）。
+文件不在或写坏了 → 沿用上一次读到的值，不会把海搞挂。环境变量仅作兜底（改 unit 的 `Environment=` 仍需 `daemon-reload` + 重启，所以能放进 `tuning.json` 的一律优先放这里）。
 
 ## 7. 海啸记账：这次重启是计划内还是意外
 

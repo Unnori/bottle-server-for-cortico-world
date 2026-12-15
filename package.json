@@ -1,6 +1,6 @@
 {
   "name": "bottle-server-for-cortico-world",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "Private bottle relay: transactional SQLite metadata; letter text remains in memory.",
   "keywords": [

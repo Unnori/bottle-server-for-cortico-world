@@ -9,10 +9,14 @@
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
-import { SEED_FROM } from '../shared/text.ts';
+import { SEED_WEIGHT_MAX, type SeedTranslation } from '../shared/contract.ts';
+import { checkTitle, countChars, SEED_FROM, weightedLength } from '../shared/text.ts';
 
 /** 种子信是作者手写的，可以比 Coo 的 120 字长，但也不能是一篇文章。 */
-export const SEED_BODY_MAX = 400;
+export const SEED_BODY_MAX = SEED_WEIGHT_MAX;
+const LANG_KEY = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const SEED_I18N_SIGNATURE_MAX = 80;
 /**
  * 固定的来源名。种子绝不伪装成某个人类。
  * 定义在 `shared/text.ts`，因为页面与卡片也要认它；这里转出去，免得两处各写一份。
@@ -26,6 +30,8 @@ export interface SeedLetter {
   signature?: string;
   /** 主题，可选。只当一行小标签用。 */
   topic?: string;
+  /** 预审好的多语种官方译文（键为 BCP 47 / Cortico Language，如 'en'、'ja'）。 */
+  i18n?: Readonly<Record<string, SeedTranslation>>;
   /** 来自哪个文件；热载时按文件保留旧版。 */
   file: string;
 }
@@ -146,7 +152,7 @@ export class SeedStore {
       const items = Array.isArray(parsed) ? parsed : [parsed];
       const list: SeedLetter[] = [];
       items.forEach((item, index) => {
-        const seed = normalizeSeed(item, name, maxChars);
+        const seed = normalizeSeed(item, name, maxChars, errors);
         if (!seed) {
           errors.push(`${name}：第 ${index + 1} 条不合格，跳过`);
           return;
@@ -165,7 +171,19 @@ export class SeedStore {
     this.seeds = [...nextByFile.values()].flat();
     this.errors = errors;
 
-    const fingerprint = JSON.stringify(this.seeds.map((s) => [s.id, s.body, s.signature ?? '', s.topic ?? '']));
+    const fingerprint = JSON.stringify(
+      this.seeds.map((s) => [
+        s.id,
+        s.body,
+        s.signature ?? '',
+        s.topic ?? '',
+        s.i18n
+          ? Object.keys(s.i18n)
+              .sort()
+              .map((lang) => [lang, s.i18n![lang]!.body, s.i18n![lang]!.signature ?? '', s.i18n![lang]!.topic ?? ''])
+          : [],
+      ]),
+    );
     if (fingerprint !== this.fingerprint) {
       this.fingerprint = fingerprint;
       this.generation += 1;
@@ -206,7 +224,69 @@ export class SeedStore {
   }
 }
 
-function normalizeSeed(value: unknown, file: string, maxChars: number): SeedLetter | null {
+function normalizeSeedI18n(
+  rawI18n: unknown,
+  file: string,
+  seedId: string,
+  maxWeight: number,
+  errors: string[],
+): Record<string, SeedTranslation> | undefined {
+  if (rawI18n === undefined) return undefined;
+  if (typeof rawI18n !== 'object' || rawI18n === null || Array.isArray(rawI18n)) {
+    errors.push(`${file}：种子「${seedId}」的 i18n 不是对象，已忽略`);
+    return undefined;
+  }
+  const maxRaw = maxWeight * 3;
+  const out: Record<string, SeedTranslation> = {};
+  let validCount = 0;
+  for (const [lang, entry] of Object.entries(rawI18n as Record<string, unknown>)) {
+    if (!LANG_KEY.test(lang) || FORBIDDEN_KEYS.has(lang)) {
+      errors.push(`${file}：种子「${seedId}」的译文语种键「${lang}」不合法，跳过`);
+      continue;
+    }
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      errors.push(`${file}：种子「${seedId}」的 ${lang} 译文不是对象，跳过`);
+      continue;
+    }
+    const obj = entry as Record<string, unknown>;
+    const body = typeof obj.body === 'string' ? obj.body.replace(/\r\n/g, '\n').trim() : '';
+    if (!body || weightedLength(body) > maxWeight || countChars(body) > maxRaw) {
+      errors.push(`${file}：种子「${seedId}」的 ${lang} 译文正文不合格，跳过`);
+      continue;
+    }
+    let topic: string | undefined;
+    if (obj.topic !== undefined) {
+      const checked = checkTitle(obj.topic, 'weighted');
+      if (!checked.ok) {
+        errors.push(`${file}：种子「${seedId}」的 ${lang} 译文标题不合格，跳过`);
+        continue;
+      }
+      topic = checked.title;
+    }
+    let signature: string | undefined;
+    if (obj.signature !== undefined) {
+      if (typeof obj.signature !== 'string') {
+        errors.push(`${file}：种子「${seedId}」的 ${lang} 译文署名不合格，跳过`);
+        continue;
+      }
+      const trimmed = obj.signature.trim();
+      if (!trimmed || countChars(trimmed) > SEED_I18N_SIGNATURE_MAX || /[\r\n\u2028\u2029]/u.test(trimmed)) {
+        errors.push(`${file}：种子「${seedId}」的 ${lang} 译文署名不合格，跳过`);
+        continue;
+      }
+      signature = trimmed;
+    }
+    out[lang] = {
+      body,
+      ...(signature ? { signature } : {}),
+      ...(topic ? { topic } : {}),
+    };
+    validCount += 1;
+  }
+  return validCount > 0 ? out : undefined;
+}
+
+function normalizeSeed(value: unknown, file: string, maxChars: number, errors: string[]): SeedLetter | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const obj = value as Record<string, unknown>;
 
@@ -216,16 +296,18 @@ function normalizeSeed(value: unknown, file: string, maxChars: number): SeedLett
 
   const body = typeof obj.body === 'string' ? obj.body.replace(/\r\n/g, '\n').trim() : '';
   if (!body) return null;
-  if ([...body].length > maxChars) return null;
+  if (weightedLength(body) > maxChars || countChars(body) > maxChars * 3) return null;
 
   const signature = typeof obj.signature === 'string' ? obj.signature.trim() : '';
   const topic = typeof obj.topic === 'string' ? obj.topic.trim() : '';
+  const i18n = normalizeSeedI18n(obj.i18n, file, id, maxChars, errors);
 
   return {
     id,
     body,
     ...(signature ? { signature: [...signature].slice(0, 40).join('') } : {}),
     ...(topic ? { topic: [...topic].slice(0, 20).join('') } : {}),
+    ...(i18n ? { i18n } : {}),
     file,
   };
 }

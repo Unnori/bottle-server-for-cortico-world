@@ -9,7 +9,8 @@
  * `tsunami` 记录（时间 + 原因 + 丢了几封）。没有这条记录，运维只能靠「怎么没人写信了」
  * 去猜，客户端也没法把「海上起了一场海啸」讲给人类听。
  */
-import { NOTE_BODY_MAX, NOTE_TTL_MS } from '../shared/contract.ts';
+import { NOTE_TTL_MS } from '../shared/contract.ts';
+import { checkNote } from '../shared/text.ts';
 export { NOTE_BODY_MAX, NOTE_TTL_HOURS } from '../shared/contract.ts';
 
 export type LetterState = 'floating' | 'caught' | 'replied' | 'archived';
@@ -23,8 +24,11 @@ export interface BotRow {
   createdAt: number;
   /** 上次重置额度的日期（服务器时区，YYYY-MM-DD）。 */
   lastResetDate: string;
+  firstCatch?:boolean;
   bottlesUsed: number;
   catchesUsed: number;
+  /** Actual assignments, unlike catchesUsed which also pays for notes and old losses. */
+  allocationsToday?:number;
   repliesMade: number;
   /** 今天领过几封系统邮件（海边邮局通道）。老数据没有这个字段，读时按 0 算。 */
   mailTaken?: number;
@@ -57,6 +61,8 @@ export interface LetterRow {
   topic?: string;
   /** 信纸与装饰，只活在内存里；`save()` 时剔除。 */
   stationery?: Stationery;
+  /** 仅活在内存里的粗判语种标签，不落盘、不进备份与统计明细。 */
+  lang?: 'zh' | 'en' | 'other';
   id: string;
   authorHash: string;
   /** 只活在内存里；`save()` 时写成空串。 */
@@ -65,10 +71,32 @@ export interface LetterRow {
   state: LetterState;
   catcherHash: string | null;
   caughtAt: number | null;
+  /** Charged allocation, removed before serving any copy or closing the hold. */
+  unservedDay?:string;
   replyWindowUntil: number | null;
   /** Removed on reply, explicit return/cancel or archive; never includes draft text. */
   replyDraftKey?: string;
   replyDraftDueAt?: number;
+  /** Non-reusable receipt IDs for cancelled/elapsed reservations, deleted when this hold ends. */
+  closedReplyIds?: string[];
+  /** First observed loss on startup. Cleared on reply; otherwise retained with the loss archive. */
+  tsunamiAt?: number;
+  /** Receipt for an explicit offshore return. Retained with the archive, visible only to the holder. */
+  offshoreReturned?: true;
+  /** Author-side isolation only; never copied into the holder's letter or reply receipt. */
+  privateReply?: true;
+  /** Public Ed25519 issuer and immutable family lineage. Never persist the signature or a content digest. */
+  originalKey?: string;
+  originalVersion?: 1;
+  originalRoot?: string;
+  originalWriter?: 'bot' | 'bridge' | 'parent';
+  repostOperation?: string;
+  repostKind?: 'free' | 'charged';
+  firstSentAt?: number;
+  /** Completed floating intervals only; the open interval begins at floatingSince. */
+  waitingMs?: number;
+  floatingSince?: number;
+  priorEncounter?: true | 'unknown';
   /** 被捞起来的次数，只作统计。 */
   deliveredCount: number;
   /** 被扔回海里的次数；达到服务端当前配置的阈值时裂开沉底。 */
@@ -86,6 +114,8 @@ export interface LetterRow {
 export interface ReplyRow {
   id: string;
   letterId: string;
+  /** One irreversible family receipt, removed with this row. No device or read tracking. */
+  landed?: true;
   /** 同样只活在内存里。 */
   body: string;
   /** 回信装饰，只活在内存里；`save()` 时剔除。 */
@@ -129,6 +159,8 @@ export interface TsunamiEvent {
 }
 
 export interface TsunamiState {
+  /** Cleared on recovery. Never use the later startup time to credit waiting. */
+  departedAt?: number;
   count: number;
   lastAt: number | null;
   /**
@@ -173,11 +205,12 @@ export interface Snapshot {
 /** Explicit allowlists are the privacy boundary for both SQLite and backups. */
 export function diskRow(table: string, row: any): Record<string, unknown> {
   const fields: Record<string, string[]> = {
-    bots: ['tokenHash','clientHash','pseudonym','createdAt','lastResetDate','bottlesUsed','catchesUsed','repliesMade','mailTaken','lastQueryAt','lastSystemMailAt','pendingSystemMailId','pendingSystemMailAt','lastSeenAt','dismissedToday'],
-    letters: ['id','authorHash','createdAt','state','catcherHash','caughtAt','replyWindowUntil','replyDraftKey','replyDraftDueAt','deliveredCount','throws','archivedReason'],
-    replies: ['id','letterId','createdAt'], seedsUsed: ['seedId','tokenHash','usedAt'],
+    bots: ['tokenHash','clientHash','pseudonym','createdAt','lastResetDate','firstCatch','bottlesUsed','catchesUsed','allocationsToday','repliesMade','mailTaken','lastQueryAt','lastSystemMailAt','pendingSystemMailId','pendingSystemMailAt','lastSeenAt','dismissedToday'],
+    letters: ['id','authorHash','createdAt','state','catcherHash','caughtAt','replyWindowUntil','replyDraftKey','replyDraftDueAt','closedReplyIds','tsunamiAt','offshoreReturned','privateReply','deliveredCount','throws','archivedReason',
+      'originalVersion','originalKey','originalRoot','originalWriter','repostOperation','repostKind','firstSentAt','waitingMs','floatingSince','priorEncounter','unservedDay'],
+    replies: ['id','letterId','createdAt','landed'], seedsUsed: ['seedId','tokenHash','usedAt'],
     notes: ['id','letterId','fromHash','toHash','body','createdAt','deliverAt','expiresAt'],
-    noteReceipts: ['id','letterId','fromHash','expiresAt'], metadata: ['count','lastAt','totalLost','log'],
+    noteReceipts: ['id','letterId','fromHash','expiresAt'], metadata: ['count','lastAt','totalLost','log','departedAt'],
   };
   return Object.fromEntries(fields[table].filter(k => row[k] !== undefined).map(k => [k, row[k]]));
 }
@@ -197,9 +230,11 @@ export function parseSnapshot(value: unknown, includeNotes = true): Snapshot {
   const bots = list(raw.bots, isBot, b => b.clientHash);
   if (new Set(bots.map(b=>b.tokenHash)).size !== bots.length) throw Error('Duplicate token');
   for (const b of bots) {
+    if(b.allocationsToday!==undefined && (!Number.isSafeInteger(b.allocationsToday)||b.allocationsToday<0))throw Error('Invalid catch count');
     for(const key of ['lastQueryAt','lastSystemMailAt','pendingSystemMailAt'] as const)if(b[key]!==undefined&&(!Number.isFinite(b[key])||b[key]!<=0))throw Error('Invalid delivery timestamp');
     if(b.pendingSystemMailId!==undefined&&(typeof b.pendingSystemMailId!=='string'||!b.pendingSystemMailId||!b.pendingSystemMailAt))throw Error('Invalid pending system mail');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(b.lastResetDate) || !b.clientHash || !b.tokenHash ||
+        b.firstCatch!==undefined && typeof b.firstCatch!=='boolean' ||
         [b.bottlesUsed,b.catchesUsed,b.repliesMade??0,b.mailTaken??0].some(n=>!Number.isSafeInteger(n)||n<0) ||
         b.lastSeenAt!==undefined&&!Number.isFinite(b.lastSeenAt) || b.dismissedToday!==undefined&&(!Array.isArray(b.dismissedToday)||b.dismissedToday.some(id=>typeof id!=='string'))) throw Error('Invalid bot quota');
   }
@@ -207,15 +242,31 @@ export function parseSnapshot(value: unknown, includeNotes = true): Snapshot {
   for (const l of letters) if (!['floating','caught','replied','archived'].includes(l.state) || !Number.isFinite(l.createdAt) ||
     !Number.isSafeInteger(l.deliveredCount) || l.deliveredCount<0 || !Number.isSafeInteger(l.throws??0) || (l.throws??0)<0 ||
     l.catcherHash!==null && typeof l.catcherHash!=='string' || l.caughtAt!==null && !Number.isFinite(l.caughtAt) ||
+    l.unservedDay!==undefined && (l.state!=='caught' || !l.catcherHash || !/^\d{4}-\d{2}-\d{2}$/.test(l.unservedDay)) ||
+    l.closedReplyIds!==undefined && (l.state!=='caught'||!Array.isArray(l.closedReplyIds)||l.closedReplyIds.some(id=>typeof id!=='string'||!/^r_[a-f0-9]{32}$/.test(id))) ||
+    l.tsunamiAt!==undefined && !Number.isSafeInteger(l.tsunamiAt) || l.offshoreReturned!==undefined && l.offshoreReturned!==true ||
+    l.privateReply!==undefined && l.privateReply!==true ||
+    l.originalKey!==undefined && (typeof l.originalKey!=='string' || !/^[\w-]{43}$/.test(l.originalKey)) ||
+    l.originalVersion!==(l.originalKey===undefined?undefined:1) ||
+    l.originalRoot!==undefined && (typeof l.originalRoot!=='string' || !l.originalRoot || l.originalRoot.length>256) ||
+    l.originalWriter!==undefined && !['bot','bridge','parent'].includes(l.originalWriter) ||
+    (l.originalKey!==undefined)!==(l.originalRoot!==undefined && l.originalWriter!==undefined) ||
+    l.originalKey===undefined && (l.originalRoot!==undefined || l.originalWriter!==undefined || l.repostOperation!==undefined) ||
+    l.repostOperation!==undefined && (typeof l.repostOperation!=='string'|| !/^[a-f0-9]{64}$/.test(l.repostOperation)) ||
+    l.repostKind!==undefined && l.repostKind!=='free' && l.repostKind!=='charged' ||
+    l.priorEncounter!==undefined && l.priorEncounter!==true && l.priorEncounter!=='unknown' ||
+    [l.firstSentAt,l.waitingMs,l.floatingSince].some(n=>n!==undefined && (!Number.isSafeInteger(n)||n<0)) ||
     l.replyWindowUntil!==null && !Number.isFinite(l.replyWindowUntil)) throw Error('Invalid letter metadata');
   const replies = list(raw.replies, isReply, r=>r.id);
-  if (new Set(replies.map(r=>r.letterId)).size!==replies.length || replies.some(r=>!Number.isFinite(r.createdAt))) throw Error('Invalid reply');
+  if (new Set(replies.map(r=>r.letterId)).size!==replies.length ||
+      replies.some(r=>!Number.isFinite(r.createdAt) || r.landed!==undefined && r.landed!==true)) throw Error('Invalid reply');
   const seedUses = list(raw.seedsUsed, isSeedUse, s=>JSON.stringify([s.seedId,s.tokenHash]));
   const notes = includeNotes ? list(raw.notes, isNote, n=>n.id) : [];
   const receipts = list(raw.noteReceipts, isReceipt, n=>n.id);
   if(raw.tsunami!==undefined){
     const t=raw.tsunami;
     if(!t||typeof t!=='object'||!Number.isSafeInteger(t.count)||t.count<0 || t.lastAt!==null&&!Number.isFinite(t.lastAt) ||
+       t.departedAt!==undefined && (!Number.isSafeInteger(t.departedAt)||t.departedAt<0) ||
       t.totalLost!==undefined&&(!Number.isSafeInteger(t.totalLost)||t.totalLost<0) || !Array.isArray(t.log) ||
       t.log.some(e=>!e||!Number.isFinite(e.at)||typeof e.reason!=='string'||!Number.isSafeInteger(e.lost)||e.lost<0))throw Error('Invalid tsunami metadata');
   }
@@ -276,7 +327,7 @@ function isReceipt(value: unknown): value is NoteReceipt {
 function isNote(value: unknown): value is NoteRow {
   const r = value as Partial<NoteRow>;
   return isReceipt(value) && typeof r.toHash === 'string' && typeof r.body === 'string' &&
-    !!r.body.trim() && [...r.body].length <= NOTE_BODY_MAX && typeof r.createdAt === 'number' && Number.isFinite(r.createdAt) &&
+    checkNote(r.body, 'weighted').ok && typeof r.createdAt === 'number' && Number.isFinite(r.createdAt) &&
     r.expiresAt === r.createdAt + NOTE_TTL_MS && (r.deliverAt === null || typeof r.deliverAt === 'number' && Number.isFinite(r.deliverAt));
 }
 
@@ -291,6 +342,7 @@ function normalizeTsunami(value: unknown): TsunamiState {
   return {
     count: typeof raw?.count === 'number' && raw.count >= 0 ? raw.count : 0,
     lastAt: typeof raw?.lastAt === 'number' ? raw.lastAt : null,
+    ...(raw?.departedAt!==undefined?{departedAt:raw.departedAt}:{}),
     totalLost: typeof raw?.totalLost === 'number' && raw.totalLost >= 0 ? raw.totalLost : 0,
     log,
   };

@@ -51,23 +51,91 @@ const LOCAL_REF = /^url\(#([A-Za-z][A-Za-z0-9_-]{0,63})\)$/;
 const FONT_FAMILY = /^[A-Za-z0-9 ,-]{1,64}$/;
 const LONG_ATTRIBUTES = new Set(['d', 'points']);
 
-export type SvgCheck = { ok: true; svg: string; bytes: number } | { ok: false; reason: string };
+export type StationeryReasonCode =
+  | 'invalid_object'
+  | 'unsupported_version'
+  | 'layout_requires_v2'
+  | 'invalid_paper'
+  | 'invalid_paper_color'
+  | 'too_many_decorations'
+  | 'mixed_single_and_multi'
+  | 'svg_total_too_large'
+  | 'stationery_too_large'
+  | 'invalid_layout'
+  | 'doodle_and_svg_exclusive'
+  | 'invalid_doodle_id'
+  | 'invalid_decoration'
+  | 'decoration_source_required'
+  | 'invalid_color'
+  | 'invalid_placement'
+  | 'invalid_size'
+  | 'invalid_metric'
+  | 'invalid_layer'
+  | 'invalid_flip'
+  | 'svg_empty'
+  | 'svg_too_large'
+  | 'svg_parse_error'
+  | 'svg_unclosed_comment'
+  | 'svg_forbidden_construct'
+  | 'svg_bad_end_tag'
+  | 'svg_mismatched_tag'
+  | 'svg_invalid_tag'
+  | 'svg_disallowed_element'
+  | 'svg_multiple_roots'
+  | 'svg_root_must_be_svg'
+  | 'svg_too_many_elements'
+  | 'svg_too_deep'
+  | 'svg_missing_attr_space'
+  | 'svg_invalid_attr_syntax'
+  | 'svg_duplicate_attr'
+  | 'svg_invalid_xmlns'
+  | 'svg_disallowed_attr'
+  | 'svg_disallowed_text'
+  | 'svg_missing_root'
+  | 'svg_unclosed_tag'
+  | 'svg_missing_viewbox'
+  | 'svg_missing_ref'
+  | 'svg_control_char'
+  | 'svg_attr_too_long'
+  | 'svg_invalid_id'
+  | 'svg_duplicate_id'
+  | 'svg_invalid_font_family'
+  | 'svg_external_ref'
+  | 'svg_unescaped_amp'
+  | 'svg_unsupported_entity';
 
-/** 校验并规范化一份自创 SVG。失败原因是给人和桌宠看的中文。 */
+export type StationeryParams = Readonly<Record<string, string | number>>;
+
+export type SvgCheck =
+  | { ok: true; svg: string; bytes: number }
+  | { ok: false; reason: string; reasonCode: StationeryReasonCode; params?: StationeryParams };
+
+function svgFail(reason: string, reasonCode: StationeryReasonCode, params?: StationeryParams): Extract<SvgCheck, { ok: false }> {
+  return params ? { ok: false, reason, reasonCode, params } : { ok: false, reason, reasonCode };
+}
+
+/** 校验并规范化一份自创 SVG。失败原因是给人和桌宠看的中文，附带机器可读 reasonCode。 */
 export function sanitizeSvg(input: unknown): SvgCheck {
-  if (typeof input !== 'string' || !input.trim()) return { ok: false, reason: '手账图是空的。' };
-  if (input.length > STATIONERY_SVG_RAW_MAX) return { ok: false, reason: `手账图太大了，规范化后不能超过 ${STATIONERY_SVG_MAX_BYTES} 字节。` };
+  if (typeof input !== 'string' || !input.trim()) return svgFail('手账图是空的。', 'svg_empty');
+  if (input.length > STATIONERY_SVG_RAW_MAX) {
+    return svgFail(`手账图太大了，规范化后不能超过 ${STATIONERY_SVG_MAX_BYTES} 字节。`, 'svg_too_large', { max: STATIONERY_SVG_MAX_BYTES });
+  }
   try {
     const svg = serialize(parse(input));
     const bytes = new TextEncoder().encode(svg).length;
-    if (bytes > STATIONERY_SVG_MAX_BYTES) return { ok: false, reason: `手账图规范化后有 ${bytes} 字节，上限是 ${STATIONERY_SVG_MAX_BYTES} 字节。可以简化线条，或改用内置图案。` };
+    if (bytes > STATIONERY_SVG_MAX_BYTES) {
+      return svgFail(`手账图规范化后有 ${bytes} 字节，上限是 ${STATIONERY_SVG_MAX_BYTES} 字节。可以简化线条，或改用内置图案。`, 'svg_too_large', { max: STATIONERY_SVG_MAX_BYTES, actual: bytes });
+    }
     return { ok: true, svg, bytes };
   } catch (error) {
-    return { ok: false, reason: error instanceof SvgRejected ? error.message : '手账图格式无法识别。' };
+    if (error instanceof SvgRejected) return svgFail(error.message, error.reasonCode, error.params);
+    return svgFail('手账图格式无法识别。', 'svg_parse_error');
   }
 }
 
-export type StationeryCheck = { ok: true; value: Stationery | null } | { ok: false; reason: string };
+export type StationeryCheck =
+  | { ok: true; value: Stationery | null }
+  | { ok: false; reason: string; reasonCode: StationeryReasonCode; params?: StationeryParams };
 
 /**
  * 校验整个 stationery 字段。`undefined`/`null` 表示不装饰（合法）。
@@ -76,43 +144,51 @@ export type StationeryCheck = { ok: true; value: Stationery | null } | { ok: fal
  */
 export function checkStationery(input: unknown): StationeryCheck {
   if (input === undefined || input === null) return { ok: true, value: null };
-  if (typeof input !== 'object' || Array.isArray(input)) return { ok: false, reason: '信纸设置格式不对。' };
+  if (typeof input !== 'object' || Array.isArray(input)) return svgFail('信纸设置格式不对。', 'invalid_object');
   const raw = input as Record<string, unknown>;
-  if (raw.v !== 1 && raw.v !== 2) return { ok: false, reason: '信纸设置版本不受支持。' };
+  if (raw.v !== 1 && raw.v !== 2) return svgFail('信纸设置版本不受支持。', 'unsupported_version');
   const layoutKeys = ['paperColor','decorations','color','x','y','width','rotation','opacity','layer','z','flipX','flipY','placement','size'];
-  if (raw.v === 1 && layoutKeys.some(key => raw[key] !== undefined)) return { ok: false, reason: '颜色与排版参数需要使用信纸版本 v:2。' };
+  if (raw.v === 1 && layoutKeys.some(key => raw[key] !== undefined)) return svgFail('颜色与排版参数需要使用信纸版本 v:2。', 'layout_requires_v2');
   const out: Stationery = { v: raw.v };
   if (raw.paper !== undefined) {
-    if (!STATIONERY_PAPERS.includes(raw.paper as StationeryPaper)) return { ok: false, reason: '信纸只能是 grid、line 或 plain。' };
+    if (!STATIONERY_PAPERS.includes(raw.paper as StationeryPaper)) return svgFail('信纸只能是 grid、line 或 plain。', 'invalid_paper');
     out.paper = raw.paper as StationeryPaper;
   }
   if (raw.v === 2) {
     try {
       if (raw.paperColor !== undefined) {
-        if (typeof raw.paperColor !== 'string' || !COLOR.test(raw.paperColor)) reject('纸色需要 #RRGGBB 格式。');
+        if (typeof raw.paperColor !== 'string' || !COLOR.test(raw.paperColor)) reject('纸色需要 #RRGGBB 格式。', 'invalid_paper_color');
         out.paperColor = (raw.paperColor as string).toLowerCase();
       }
       let entries: unknown[] = [];
       const singleKeys = ['doodle','customSvg','color','x','y','width','rotation','opacity','layer','z','flipX','flipY','placement','size'];
       if (raw.decorations !== undefined) {
-        if (!Array.isArray(raw.decorations) || raw.decorations.length > STATIONERY_MAX_DECORATIONS) reject(`一封信最多放 ${STATIONERY_MAX_DECORATIONS} 幅图案。`);
-        if (singleKeys.some(key => raw[key] !== undefined)) reject('单图简写和 decorations 多图列表不能同时使用。');
+        if (!Array.isArray(raw.decorations) || raw.decorations.length > STATIONERY_MAX_DECORATIONS) {
+          reject(`一封信最多放 ${STATIONERY_MAX_DECORATIONS} 幅图案。`, 'too_many_decorations', { max: STATIONERY_MAX_DECORATIONS });
+        }
+        if (singleKeys.some(key => raw[key] !== undefined)) reject('单图简写和 decorations 多图列表不能同时使用。', 'mixed_single_and_multi');
         entries = raw.decorations as unknown[];
       } else if (singleKeys.some(key => raw[key] !== undefined)) entries = [raw];
       const decorations = Array.from(entries, checkDecoration);
       const total = decorations.reduce((n, d) => n + (d.customSvg ? new TextEncoder().encode(d.customSvg).length : 0), 0);
-      if (total > STATIONERY_SVG_TOTAL_MAX_BYTES) reject(`整封信的自创图合计不能超过 ${STATIONERY_SVG_TOTAL_MAX_BYTES} 字节。`);
+      if (total > STATIONERY_SVG_TOTAL_MAX_BYTES) {
+        reject(`整封信的自创图合计不能超过 ${STATIONERY_SVG_TOTAL_MAX_BYTES} 字节。`, 'svg_total_too_large', { max: STATIONERY_SVG_TOTAL_MAX_BYTES, actual: total });
+      }
       if (decorations.length) out.decorations = decorations;
-      if (new TextEncoder().encode(JSON.stringify(out)).length > STATIONERY_MAX_BYTES) reject('信纸排版数据太大，请简化图案。');
+      const totalBytes = new TextEncoder().encode(JSON.stringify(out)).length;
+      if (totalBytes > STATIONERY_MAX_BYTES) {
+        reject('信纸排版数据太大，请简化图案。', 'stationery_too_large', { max: STATIONERY_MAX_BYTES, actual: totalBytes });
+      }
       return { ok: true, value: out.paper || out.paperColor || decorations.length ? out : null };
     } catch (error) {
-      return { ok: false, reason: error instanceof SvgRejected ? error.message : '信纸排版格式不对。' };
+      if (error instanceof SvgRejected) return svgFail(error.message, error.reasonCode, error.params);
+      return svgFail('信纸排版格式不对。', 'invalid_layout');
     }
   }
   const hasDoodle = raw.doodle !== undefined, hasSvg = raw.customSvg !== undefined;
-  if (hasDoodle && hasSvg) return { ok: false, reason: '内置图案和自创手账图只能二选一。' };
+  if (hasDoodle && hasSvg) return svgFail('内置图案和自创手账图只能二选一。', 'doodle_and_svg_exclusive');
   if (hasDoodle) {
-    if (typeof raw.doodle !== 'string' || !DOODLE_ID.test(raw.doodle)) return { ok: false, reason: '内置图案 ID 格式不对。' };
+    if (typeof raw.doodle !== 'string' || !DOODLE_ID.test(raw.doodle)) return svgFail('内置图案 ID 格式不对。', 'invalid_doodle_id');
     out.doodle = raw.doodle;
   }
   if (hasSvg) {
@@ -124,40 +200,42 @@ export function checkStationery(input: unknown): StationeryCheck {
 }
 
 function checkDecoration(input: unknown, index: number): StationeryDecoration {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) reject('每幅图案都需要独立的设置。');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) reject('每幅图案都需要独立的设置。', 'invalid_decoration');
   const raw = input as Record<string, unknown>;
-  if ((raw.doodle !== undefined) === (raw.customSvg !== undefined)) reject('每幅图案需要且只能选择一个 doodle 或 customSvg。');
+  if ((raw.doodle !== undefined) === (raw.customSvg !== undefined)) reject('每幅图案需要且只能选择一个 doodle 或 customSvg。', 'decoration_source_required');
   const out: StationeryDecoration = {};
   if (raw.doodle !== undefined) {
-    if (typeof raw.doodle !== 'string' || !DOODLE_ID.test(raw.doodle)) reject('内置图案 ID 格式不对。');
+    if (typeof raw.doodle !== 'string' || !DOODLE_ID.test(raw.doodle)) reject('内置图案 ID 格式不对。', 'invalid_doodle_id');
     out.doodle = raw.doodle as string;
   }
   if (raw.color !== undefined) {
-    if (typeof raw.color !== 'string' || !COLOR.test(raw.color)) reject('图案颜色需要 #RRGGBB 格式。');
+    if (typeof raw.color !== 'string' || !COLOR.test(raw.color)) reject('图案颜色需要 #RRGGBB 格式。', 'invalid_color');
     out.color = (raw.color as string).toLowerCase();
   }
   if (raw.customSvg !== undefined) {
     const svg = out.color ? recolorSvg(raw.customSvg, out.color) : sanitizeSvg(raw.customSvg);
-    if (!svg.ok) reject(svg.reason);
+    if (!svg.ok) reject(svg.reason, svg.reasonCode, svg.params);
     out.customSvg = (svg as Extract<SvgCheck, { ok: true }>).svg;
   }
   const placement = raw.placement === undefined ? 'bottom-right' : raw.placement;
-  if (typeof placement !== 'string' || !Object.hasOwn(PLACEMENTS, placement)) reject('图案位置只支持四角或 center。');
+  if (typeof placement !== 'string' || !Object.hasOwn(PLACEMENTS, placement)) reject('图案位置只支持四角或 center。', 'invalid_placement');
   const size = raw.size === undefined ? 'medium' : raw.size;
-  if (typeof size !== 'string' || !Object.hasOwn(SIZES, size)) reject('图案大小只支持 small、medium 或 large。');
+  if (typeof size !== 'string' || !Object.hasOwn(SIZES, size)) reject('图案大小只支持 small、medium 或 large。', 'invalid_size');
   const [x, y] = PLACEMENTS[placement as keyof typeof PLACEMENTS];
   for (const [key, min, max, fallback] of [
     ['x',0,100,x], ['y',0,100,y], ['width',4,100,SIZES[size as keyof typeof SIZES]],
     ['rotation',-180,180,0], ['opacity',0,.65,.28], ['z',0,7,index],
   ] as const) {
     const value = raw[key] === undefined ? fallback : raw[key];
-    if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max || key === 'z' && !Number.isInteger(value)) reject(`图案 ${key} 需要 ${min}—${max} 之间的${key === 'z' ? '整数' : '数值'}。`);
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max || key === 'z' && !Number.isInteger(value)) {
+      reject(`图案 ${key} 需要 ${min}—${max} 之间的${key === 'z' ? '整数' : '数值'}。`, 'invalid_metric', { key, min, max });
+    }
     out[key] = value as number;
   }
-  if (raw.layer !== undefined && raw.layer !== 'behind' && raw.layer !== 'front') reject('图层只能是 behind 或 front。');
+  if (raw.layer !== undefined && raw.layer !== 'behind' && raw.layer !== 'front') reject('图层只能是 behind 或 front。', 'invalid_layer');
   out.layer = raw.layer === 'front' ? 'front' : 'behind';
   for (const key of ['flipX','flipY'] as const) {
-    if (raw[key] !== undefined && typeof raw[key] !== 'boolean') reject(`${key} 需要布尔值。`);
+    if (raw[key] !== undefined && typeof raw[key] !== 'boolean') reject(`${key} 需要布尔值。`, 'invalid_flip', { key });
     if (raw[key] !== undefined) out[key] = raw[key] as boolean;
   }
   return out;
@@ -165,7 +243,7 @@ function checkDecoration(input: unknown, index: number): StationeryDecoration {
 
 /** 仅更换画笔颜色；留白、透明区域与内部渐变/裁剪引用保持原样。 */
 export function recolorSvg(input: unknown, color: string): SvgCheck {
-  if (!COLOR.test(color)) return { ok: false, reason: '图案颜色需要 #RRGGBB 格式。' };
+  if (!COLOR.test(color)) return svgFail('图案颜色需要 #RRGGBB 格式。', 'invalid_color');
   const checked = sanitizeSvg(input);
   if (!checked.ok) return checked;
   const root = parse(checked.svg);
@@ -195,8 +273,18 @@ export function storedStationery(input: unknown): Stationery | undefined {
   return checked.ok && checked.value ? checked.value : undefined;
 }
 
-class SvgRejected extends Error {}
-const reject = (message: string): never => { throw new SvgRejected(message); };
+class SvgRejected extends Error {
+  readonly reasonCode: StationeryReasonCode;
+  readonly params?: StationeryParams;
+  constructor(message: string, reasonCode: StationeryReasonCode, params?: StationeryParams) {
+    super(message);
+    this.reasonCode = reasonCode;
+    this.params = params;
+  }
+}
+const reject = (message: string, reasonCode: StationeryReasonCode, params?: StationeryParams): never => {
+  throw new SvgRejected(message, reasonCode, params);
+};
 
 interface SvgNode { name: string; attrs: Array<[string, string]>; children: Array<SvgNode | string> }
 
@@ -212,28 +300,28 @@ function parse(input: string): SvgNode {
   while (pos < source.length) {
     if (source.startsWith('<!--', pos)) {
       const end = source.indexOf('-->', pos + 4);
-      if (end < 0) reject('手账图里有没有结束的注释。');
+      if (end < 0) reject('手账图里有没有结束的注释。', 'svg_unclosed_comment');
       pos = end + 3;
       continue;
     }
-    if (source.startsWith('<!', pos) || source.startsWith('<?', pos)) reject('手账图不能包含 DOCTYPE、CDATA 或处理指令。');
+    if (source.startsWith('<!', pos) || source.startsWith('<?', pos)) reject('手账图不能包含 DOCTYPE、CDATA 或处理指令。', 'svg_forbidden_construct');
     if (source.startsWith('</', pos)) {
       const match = /^<\/([A-Za-z][A-Za-z0-9]*)\s*>/.exec(source.slice(pos));
-      if (!match) reject('手账图的结束标签格式不对。');
+      if (!match) reject('手账图的结束标签格式不对。', 'svg_bad_end_tag');
       const open = stack.pop();
-      if (!open || open.name !== match![1]) reject('手账图的标签没有正确配对。');
+      if (!open || open.name !== match![1]) reject('手账图的标签没有正确配对。', 'svg_mismatched_tag');
       pos += match![0].length;
       continue;
     }
     if (source[pos] === '<') {
       const nameMatch = /^<([A-Za-z][A-Za-z0-9:]*)/.exec(source.slice(pos));
-      if (!nameMatch) reject('手账图里有无法识别的 < 符号。');
+      if (!nameMatch) reject('手账图里有无法识别的 < 符号。', 'svg_invalid_tag');
       const name = nameMatch![1]!;
-      if (!ELEMENTS.has(name)) reject(`手账图不支持 <${name}> 元素。`);
-      if (root && stack.length === 0) reject('手账图只能有一个 <svg> 根元素。');
-      if (!root && name !== 'svg') reject('手账图必须以 <svg> 开头。');
-      if (++elements > STATIONERY_SVG_MAX_ELEMENTS) reject(`手账图的元素太多了（上限 ${STATIONERY_SVG_MAX_ELEMENTS} 个）。`);
-      if (stack.length >= STATIONERY_SVG_MAX_DEPTH) reject('手账图嵌套太深了。');
+      if (!ELEMENTS.has(name)) reject(`手账图不支持 <${name}> 元素。`, 'svg_disallowed_element', { element: name });
+      if (root && stack.length === 0) reject('手账图只能有一个 <svg> 根元素。', 'svg_multiple_roots');
+      if (!root && name !== 'svg') reject('手账图必须以 <svg> 开头。', 'svg_root_must_be_svg');
+      if (++elements > STATIONERY_SVG_MAX_ELEMENTS) reject(`手账图的元素太多了（上限 ${STATIONERY_SVG_MAX_ELEMENTS} 个）。`, 'svg_too_many_elements', { max: STATIONERY_SVG_MAX_ELEMENTS });
+      if (stack.length >= STATIONERY_SVG_MAX_DEPTH) reject('手账图嵌套太深了。', 'svg_too_deep', { max: STATIONERY_SVG_MAX_DEPTH });
       pos += nameMatch![0].length;
       const node: SvgNode = { name, attrs: [], children: [] };
       const seen = new Set<string>();
@@ -243,18 +331,18 @@ function parse(input: string): SvgNode {
         pos += space.length;
         if (source.startsWith('/>', pos)) { pos += 2; selfClosing = true; break; }
         if (source[pos] === '>') { pos += 1; break; }
-        if (!space) reject('手账图的属性之间缺少空格。');
+        if (!space) reject('手账图的属性之间缺少空格。', 'svg_missing_attr_space');
         const attr = /^([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*("([^"]*)"|'([^']*)')/.exec(source.slice(pos));
-        if (!attr) reject(`<${name}> 的属性必须写成 名称="值"。`);
+        if (!attr) reject(`<${name}> 的属性必须写成 名称="值"。`, 'svg_invalid_attr_syntax', { element: name });
         pos += attr![0].length;
         const key = attr![1]!, value = decodeText(attr![3] ?? attr![4] ?? '');
-        if (seen.has(key)) reject(`<${name}> 有重复的 ${key} 属性。`);
+        if (seen.has(key)) reject(`<${name}> 有重复的 ${key} 属性。`, 'svg_duplicate_attr', { element: name, attr: key });
         seen.add(key);
         if (key === 'xmlns') {
-          if (name !== 'svg' || value !== SVG_NS) reject('手账图的 xmlns 只能是标准 SVG 命名空间。');
+          if (name !== 'svg' || value !== SVG_NS) reject('手账图的 xmlns 只能是标准 SVG 命名空间。', 'svg_invalid_xmlns');
           continue; // 输出时统一补上
         }
-        if (!ATTRIBUTES.has(key)) reject(`手账图不支持 ${key} 属性。`);
+        if (!ATTRIBUTES.has(key)) reject(`手账图不支持 ${key} 属性。`, 'svg_disallowed_attr', { attr: key });
         node.attrs.push([key, checkValue(name, key, value, ids, refs)]);
       }
       if (stack.length) stack[stack.length - 1]!.children.push(node);
@@ -267,30 +355,30 @@ function parse(input: string): SvgNode {
     pos = next < 0 ? source.length : next;
     if (!text.trim()) continue;
     const parent = stack[stack.length - 1];
-    if (!parent || !TEXT_ELEMENTS.has(parent.name)) reject('手账图只能在 <text> 或 <tspan> 里写文字。');
+    if (!parent || !TEXT_ELEMENTS.has(parent.name)) reject('手账图只能在 <text> 或 <tspan> 里写文字。', 'svg_disallowed_text');
     parent!.children.push(decodeText(text));
   }
-  if (!root) reject('手账图必须有一个 <svg> 根元素。');
-  if (stack.length) reject('手账图的标签没有闭合。');
-  if (!root!.attrs.some(([key]) => key === 'viewBox')) reject('手账图的 <svg> 需要 viewBox，才能按信纸大小缩放。');
-  for (const ref of refs) if (!ids.has(ref)) reject(`手账图引用了不存在的 #${ref}。`);
+  if (!root) reject('手账图必须有一个 <svg> 根元素。', 'svg_missing_root');
+  if (stack.length) reject('手账图的标签没有闭合。', 'svg_unclosed_tag');
+  if (!root!.attrs.some(([key]) => key === 'viewBox')) reject('手账图的 <svg> 需要 viewBox，才能按信纸大小缩放。', 'svg_missing_viewbox');
+  for (const ref of refs) if (!ids.has(ref)) reject(`手账图引用了不存在的 #${ref}。`, 'svg_missing_ref', { ref });
   return root!;
 }
 
 function checkValue(element: string, key: string, value: string, ids: Set<string>, refs: Set<string>): string {
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(value)) reject(`${key} 属性里有控制字符。`);
-  if (value.length > (LONG_ATTRIBUTES.has(key) ? STATIONERY_SVG_MAX_BYTES : 256)) reject(`${key} 属性太长了。`);
+  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(value)) reject(`${key} 属性里有控制字符。`, 'svg_control_char', { attr: key });
+  if (value.length > (LONG_ATTRIBUTES.has(key) ? STATIONERY_SVG_MAX_BYTES : 256)) reject(`${key} 属性太长了。`, 'svg_attr_too_long', { attr: key });
   if (key === 'id') {
-    if (!ID_VALUE.test(value)) reject('id 只能用字母开头的字母、数字、下划线或连字符。');
-    if (ids.has(value)) reject(`id「${value}」重复了。`);
+    if (!ID_VALUE.test(value)) reject('id 只能用字母开头的字母、数字、下划线或连字符。', 'svg_invalid_id');
+    if (ids.has(value)) reject(`id「${value}」重复了。`, 'svg_duplicate_id', { id: value });
     ids.add(value);
     return value;
   }
-  if (key === 'font-family' && !FONT_FAMILY.test(value)) reject('font-family 只能写系统字体名。');
+  if (key === 'font-family' && !FONT_FAMILY.test(value)) reject('font-family 只能写系统字体名。', 'svg_invalid_font_family');
   if (/url\s*\(/i.test(value)) {
     const ref = LOCAL_REF.exec(value);
-    if (!ref || !REFERENCE_ATTRIBUTES.has(key)) reject(`<${element}> 的 ${key} 只能引用本图内部的 url(#id)，不能引用外部资源。`);
+    if (!ref || !REFERENCE_ATTRIBUTES.has(key)) reject(`<${element}> 的 ${key} 只能引用本图内部的 url(#id)，不能引用外部资源。`, 'svg_external_ref', { element, attr: key });
     refs.add(ref![1]!);
   }
   return value;
@@ -298,7 +386,7 @@ function checkValue(element: string, key: string, value: string, ids: Set<string
 
 function decodeText(text: string): string {
   return text.replace(/&(#x[0-9A-Fa-f]{1,6}|#[0-9]{1,7}|[A-Za-z]+);|&/g, (whole, entity: string | undefined) => {
-    if (!entity) return reject('手账图里有未转义的 & 符号。');
+    if (!entity) return reject('手账图里有未转义的 & 符号。', 'svg_unescaped_amp');
     if (entity === 'amp') return '&';
     if (entity === 'lt') return '<';
     if (entity === 'gt') return '>';
@@ -308,7 +396,7 @@ function decodeText(text: string): string {
       const code = entity[1] === 'x' ? Number.parseInt(entity.slice(2), 16) : Number.parseInt(entity.slice(1), 10);
       if (code === 0x9 || code === 0xA || code === 0xD || code >= 0x20 && code <= 0xD7FF || code >= 0xE000 && code <= 0x10FFFF) return String.fromCodePoint(code);
     }
-    return reject(`手账图不支持 ${whole} 这种实体。`);
+    return reject(`手账图不支持 ${whole} 这种实体。`, 'svg_unsupported_entity');
   });
 }
 

@@ -20,7 +20,12 @@ function seeded(seed: number): () => number {
 }
 
 /** 把 makePseudonym 的词库偷出来看（靠同种子枚举反推不现实，直接读源码常量更稳）。 */
-async function readWordLists(): Promise<{ adjectives: string[]; nouns: string[] }> {
+async function readWordLists(): Promise<{
+  adjectives: string[];
+  nouns: string[];
+  enAdjectives: string[];
+  enNouns: string[];
+}> {
   const src = await import('node:fs').then((fs) =>
     fs.readFileSync(new URL('../server/app.ts', import.meta.url), 'utf8'),
   );
@@ -29,7 +34,12 @@ async function readWordLists(): Promise<{ adjectives: string[]; nouns: string[] 
     if (!m) throw new Error(`没找到 ${name}`);
     return [...m[1]!.matchAll(/'([^']+)'/g)].map((x) => x[1]!);
   };
-  return { adjectives: grab('ADJECTIVES'), nouns: grab('NOUNS') };
+  return {
+    adjectives: grab('ADJECTIVES'),
+    nouns: grab('NOUNS'),
+    enAdjectives: grab('EN_ADJECTIVES'),
+    enNouns: grab('EN_NOUNS'),
+  };
 }
 
 describe('化名 · 形状必须过客户端校验', () => {
@@ -159,4 +169,37 @@ it('exhausting reserved-name retries still produces a permitted name', async () 
   expect(isPseudonym(name)).toBe(true);
   expect(name.startsWith('千灯海图#')).toBe(false);
   expect(name.startsWith('南汀浮田#')).toBe(false);
+});
+
+describe('化名 · 英文栖潮海词库（v1.1）', () => {
+  it('英文两库干净：无重复、大小写不重词、规模达标且不含居民名', async () => {
+    const { enAdjectives, enNouns } = await readWordLists();
+    expect(enAdjectives.length).toBeGreaterThanOrEqual(50);
+    expect(enNouns.length).toBeGreaterThanOrEqual(50);
+    expect(new Set(enAdjectives.map(w => w.toLowerCase())).size).toBe(enAdjectives.length);
+    expect(new Set(enNouns.map(w => w.toLowerCase())).size).toBe(enNouns.length);
+    const nounSet = new Set(enNouns.map(w => w.toLowerCase()));
+    expect(enAdjectives.filter(a => nounSet.has(a.toLowerCase()))).toEqual([]);
+    expect(enAdjectives.length * enNouns.length * 9000).toBeGreaterThanOrEqual(1_000_000);
+    const banned = ['jianbo', 'aheng', 'xiaoman', 'lohuan', 'liangjie', 'qili', 'xiaotao', 'aduo', 'laolin', 'laowu', 'sutang', 'laozhou'];
+    const all = [...enAdjectives, ...enNouns].map(w => w.toLowerCase());
+    for (const r of banned) expect(all.some(w => w.includes(r))).toBe(false);
+  });
+
+  it('英文词库任意组合及 2000 次随机生成均通过 isPseudonym / safePseudonym，且避开专名', async () => {
+    const { enAdjectives, enNouns } = await readWordLists();
+    for (const prefix of enAdjectives) for (const noun of enNouns) {
+      const full = `${prefix} ${noun}#1000`;
+      expect(isPseudonym(full)).toBe(true);
+      expect(safePseudonym(full)).toBe(full);
+    }
+    for (let i = 0; i < 2000; i++) {
+      const p = makePseudonym(Math.random, 'en');
+      expect(isPseudonym(p)).toBe(true);
+      expect(p.startsWith('SouthShoal SeaChart#')).toBe(false);
+    }
+    expect(makePseudonym(seeded(7), 'zh')).toMatch(/^[\p{Script=Han}]+#\d{4}$/u);
+    expect(makePseudonym(seeded(7), 'zh-Hant')).toMatch(/^[\p{Script=Han}]+#\d{4}$/u);
+    expect(makePseudonym(seeded(7), 'en-US')).toMatch(/^[A-Za-z]+ [A-Za-z]+#\d{4}$/);
+  });
 });

@@ -1,0 +1,11 @@
+{
+  "protocolRevision": 2,
+  "files": {
+    "shared/ago.ts": "a25889a1b2f47fda149d0c28b825a677336dafc21a90d910f9ba7635e946e0aa",
+    "shared/contract.ts": "34302fb731c952d1e9aa56b2bff5e60c849bc1d05a1ed9cde4b7d42a022bb3bf",
+    "shared/seedSlots.ts": "0204f884885baf972a2271fe3b052768bd78d1935c369a452ed2ecbdec2bce87",
+    "shared/stationery.ts": "0110ce9c83cdcad968c1a7ea399283a3fbafacca78fca67f1cfa7af8d2380779",
+    "shared/text.ts": "9babcbef579f6cca0031f98b104eb6eab6500351eaff1f63b480f17c346bf6a6",
+    "shared/tide.ts": "b0ba3fe06dc720ceb31338d60786376c2e01b507673431913e97cf7ac8cc12dc"
+  }
+}

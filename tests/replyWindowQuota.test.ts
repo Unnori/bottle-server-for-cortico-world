@@ -161,10 +161,10 @@ describe('B. 跟着 tuning 热载变化', () => {
 });
 
 describe('C. 默认值与边界', () => {
-  it('默认 72', () => {
+  it('新分配默认 24', () => {
     const h = rig();
     const me = h.token('me');
-    expect(h.quota(me).reply_window_hours).toBe(72);
+    expect(h.quota(me).reply_window_hours).toBe(24);
   });
 
   it('最小 1（不会出现 0 或负数）', () => {

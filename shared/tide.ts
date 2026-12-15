@@ -21,6 +21,18 @@ const SYNODIC = 29.530588 * DAY;
 const SEA_TZ_OFFSET = 8 * HOUR;
 
 export type TideState = '涨' | '退' | '平';
+export type TideStateCode = 'rising' | 'falling' | 'slack';
+export type MoonPhaseCode =
+  | 'new'
+  | 'waxing_crescent'
+  | 'first_quarter'
+  | 'waxing_gibbous'
+  | 'full'
+  | 'waning_gibbous'
+  | 'last_quarter'
+  | 'waning_crescent';
+export type WindDirCode = 'N' | 'NE' | 'E' | 'SE' | 'S' | 'SW' | 'W' | 'NW';
+export type VisibilityCode = 'clear' | 'fair' | 'mist' | 'fog';
 
 export interface SeaState {
   /** 栖潮海的第几天，从 1 开始。 */
@@ -29,6 +41,7 @@ export interface SeaState {
     /** 潮位 0–100。 */
     level: number;
     state: TideState;
+    stateCode: TideStateCode;
     /** 距下一次满潮还有几分钟。 */
     nextHighInMin: number;
     /** 距下一次干潮还有几分钟。 */
@@ -37,13 +50,15 @@ export interface SeaState {
   moon: {
     /** 新月 / 娥眉月 / 上弦 / 盈凸 / 满月 / 亏凸 / 下弦 / 残月 */
     name: string;
+    code: MoonPhaseCode;
     /** 0–1 的相位，0 = 朔。 */
     phase: number;
     /** 照亮比例，0–100。 */
     illum: number;
   };
-  wind: { dir: string; level: number };
+  wind: { dir: string; dirCode: WindDirCode; level: number };
   visibility: string;
+  visibilityCode: VisibilityCode;
   waterTempC: number;
   /** HH:MM（+08）。 */
   sunrise: string;
@@ -52,8 +67,20 @@ export interface SeaState {
 }
 
 const MOON_NAMES = ['新月', '娥眉月', '上弦', '盈凸', '满月', '亏凸', '下弦', '残月'] as const;
+const MOON_CODES: readonly MoonPhaseCode[] = [
+  'new',
+  'waxing_crescent',
+  'first_quarter',
+  'waxing_gibbous',
+  'full',
+  'waning_gibbous',
+  'last_quarter',
+  'waning_crescent',
+];
 const WIND_DIRS = ['北', '东北', '东', '东南', '南', '西南', '西', '西北'] as const;
+const WIND_DIR_CODES: readonly WindDirCode[] = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
 const VISIBILITY = ['清明', '清明', '尚可', '尚可', '轻雾', '起雾'] as const;
+const VISIBILITY_CODES: readonly VisibilityCode[] = ['clear', 'clear', 'fair', 'fair', 'mist', 'fog'];
 
 /** 32 位小哈希，用来让“同一天的风”稳定又不重复。 */
 function hash32(n: number): number {
@@ -102,21 +129,28 @@ export function seaStateAt(at: number): SeaState {
   // 2..98，避免出现 0 / 100 这种一看就是公式的端点
   const level = Math.round(50 + 48 * sine);
   const state: TideState = cosine > 0.15 ? '涨' : cosine < -0.15 ? '退' : '平';
+  const stateCode: TideStateCode = cosine > 0.15 ? 'rising' : cosine < -0.15 ? 'falling' : 'slack';
   const nextHighInMin = Math.round(mod(0.25 - phaseOfTide, 1) * TIDE_PERIOD / 60_000);
   const nextLowInMin = Math.round(mod(0.75 - phaseOfTide, 1) * TIDE_PERIOD / 60_000);
 
   // ── 月相 ──
   const moonPhase = mod(at - SEA_EPOCH, SYNODIC) / SYNODIC;
-  const moonName = MOON_NAMES[Math.floor(moonPhase * 8 + 0.5) % 8]!;
+  const moonIdx = Math.floor(moonPhase * 8 + 0.5) % 8;
+  const moonName = MOON_NAMES[moonIdx]!;
+  const moonCode = MOON_CODES[moonIdx]!;
   const illum = Math.round(((1 - Math.cos(2 * Math.PI * moonPhase)) / 2) * 100);
 
   // ── 风与能见度：同一天稳定，换天就换 ──
   const dayIndex = Math.floor((at - SEA_EPOCH) / DAY);
   const hWind = hash32(dayIndex);
-  const dir = WIND_DIRS[hWind % WIND_DIRS.length]!;
+  const windIdx = hWind % WIND_DIRS.length;
+  const dir = WIND_DIRS[windIdx]!;
+  const dirCode = WIND_DIR_CODES[windIdx]!;
   const windLevel = hWind % 7; // 0–6 级
   const hVis = hash32(dayIndex * 31 + 7);
-  const visibility = VISIBILITY[hVis % VISIBILITY.length]!;
+  const visIdx = hVis % VISIBILITY.length;
+  const visibility = VISIBILITY[visIdx]!;
+  const visibilityCode = VISIBILITY_CODES[visIdx]!;
 
   // ── 水温：季节正弦，14–26℃ 之间 ──
   const doy = dayOfYear(at);
@@ -129,10 +163,11 @@ export function seaStateAt(at: number): SeaState {
 
   return {
     day,
-    tide: { level, state, nextHighInMin, nextLowInMin },
-    moon: { name: moonName, phase: Math.round(moonPhase * 1000) / 1000, illum },
-    wind: { dir, level: windLevel },
+    tide: { level, state, stateCode, nextHighInMin, nextLowInMin },
+    moon: { name: moonName, code: moonCode, phase: Math.round(moonPhase * 1000) / 1000, illum },
+    wind: { dir, dirCode, level: windLevel },
     visibility,
+    visibilityCode,
     waterTempC,
     sunrise,
     sunset,

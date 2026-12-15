@@ -19,17 +19,17 @@ function collect(path) {
     for (const name of readdirSync(full).sort()) collect(path + '/' + name);
     return;
   }
-  const allowed = /^(?:server\/[a-z][a-zA-Z0-9-]*\.ts|server\/public\/index\.html|shared\/[a-z][a-zA-Z0-9-]*\.ts|deploy\/(?:README\.md|MIGRATION-1\.0\.0\.md|[a-z][a-z0-9-]*\.(?:sh|service|timer|caddy)))$/;
+  const allowed = /^(?:server\/[a-z][a-zA-Z0-9-]*\.ts|server\/public\/index(?:\.en)?\.html|shared\/[a-z][a-zA-Z0-9-]*\.ts|deploy\/(?:README\.md|MIGRATION-1\.0\.0\.md|[a-z][a-z0-9-]*\.(?:sh|service|timer|caddy)))$/;
   if (!stat.isFile() || !allowed.test(path)) throw Error('Unexpected deployment file: ' + path);
   files.push(path);
 }
 for (const folder of ['server', 'shared', 'deploy']) collect(folder);
-for (const file of ['package.json', 'README.md', 'SECURITY.md', 'CHANGELOG.md', 'LICENSE']) {
+for (const file of ['package.json', 'README.md', 'README_en.md', 'SECURITY.md', 'CHANGELOG.md', 'LICENSE']) {
   if (!lstatSync(join(root, file)).isFile()) throw Error('Missing deployment file: ' + file);
   files.push(file);
 }
 files.sort();
-for (const file of ['server/main.ts','server/app.ts','server/db.ts','server/database.ts','server/deadlines.ts','server/records.ts','server/sqlite.ts','server/storage-cli.ts','server/metrics.ts','shared/contract.ts','shared/stationery.ts','deploy/bottle-backup.sh','deploy/reading-pages.caddy','deploy/MIGRATION-1.0.0.md']) {
+for (const file of ['server/main.ts','server/app.ts','server/db.ts','server/database.ts','server/deadlines.ts','server/drift.ts','server/original.ts','server/records.ts','server/sqlite.ts','server/storage-cli.ts','server/metrics.ts','shared/contract.ts','shared/stationery.ts','deploy/bottle-backup.sh','deploy/reading-pages.caddy','deploy/MIGRATION-1.0.0.md']) {
   if (!files.includes(file)) throw Error('Missing runtime file: ' + file);
 }
 if (process.argv.includes('--check-only')) {

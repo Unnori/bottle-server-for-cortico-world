@@ -40,6 +40,9 @@ export interface RealStats {
   /** 说不上死法的 archived（老数据没有 archivedReason）。 */
   archivedUnknown: number;
   thrownToday: number;
+  compensatedToday: number;
+  chargedRepostsToday: number;
+  compensatedTotal: number;
   caughtToday: number;
   repliesToday: number;
   /**
@@ -56,6 +59,7 @@ export interface RealStats {
   seedUsersToday: number;
   seedActionsToday: number;
   catchCountTotal: number;
+  actualCatchesToday: number;
   repliesTotal: number;
   /** 回信 / 投入，0–1。**比率类，永不公开。** */
   replyRate: number;
@@ -170,7 +174,10 @@ export function collectRealStats(db: Db, seeds: SeedStats | null, opts: CollectO
     sunk,
     tsunamiLost,
     archivedUnknown: Math.max(0, byState('archived') - sunk - tsunamiLost),
-    thrownToday: letters.filter((letter) => dayStart(letter.createdAt) === today).length,
+    thrownToday: letters.filter((letter) => !letter.repostKind && dayStart(letter.createdAt) === today).length,
+    compensatedToday: letters.filter(l=>l.repostKind==='free' && dayStart(l.createdAt)===today).length,
+    chargedRepostsToday: letters.filter(l=>l.repostKind==='charged' && dayStart(l.createdAt)===today).length,
+    compensatedTotal: letters.filter(l=>l.repostKind==='free').length,
     caughtToday: letters.filter(
       (letter) => letter.caughtAt !== null && dayStart(letter.caughtAt) === today,
     ).length,
@@ -185,6 +192,7 @@ export function collectRealStats(db: Db, seeds: SeedStats | null, opts: CollectO
     seedActionsToday: todayBots.reduce((sum, bot) => sum + Math.max(0, bot.mailTaken ?? 0), 0),
 
     catchCountTotal,
+    actualCatchesToday: todayBots.reduce((n,bot)=>n+(bot.allocationsToday??0),0),
     repliesTotal,
     replyRate: letters.length ? Math.round((repliesTotal / letters.length) * 1000) / 1000 : 0,
     oldestAtSeaDays,

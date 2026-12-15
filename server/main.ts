@@ -24,26 +24,34 @@ import { makeTuningReader, tuningPathFor, type Tuning } from './tuning.ts';
 
 const MAX_BODY = 16 * 1024;
 /**
- * 只有能带信纸的三个入口放宽：8 KiB 手账图经 JSON 转义后可能翻倍，再加正文与标题。
+ * 只有能带信纸的入口放宽：8 KiB 手账图经 JSON 转义后可能翻倍，再加正文与标题。
  * 其余入口保持 16 KiB，不取消全站上限。
  */
-const STATIONERY_PATHS = new Set(['/throw', '/reply', '/repost']);
+const STATIONERY_PATHS = new Set(['/throw', '/throw/parent', '/reply', '/repost', '/repost/confirmed']);
 const MAX_STATIONERY_BODY = 40 * 1024;
 
 function readJson(req: IncomingMessage, limit = MAX_BODY): Promise<unknown> {
   return new Promise((resolvePromise, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
+    let settled = false;
     req.on('data', (chunk: Buffer) => {
       size += chunk.length;
+      if (settled) {
+        if (size > limit * 4) req.destroy();
+        return;
+      }
       if (size > limit) {
+        settled = true;
+        chunks.length = 0;
         reject(new Error('body too large'));
-        req.destroy();
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       const text = Buffer.concat(chunks).toString('utf8').trim();
       if (!text) {
         resolvePromise({});
@@ -55,18 +63,25 @@ function readJson(req: IncomingMessage, limit = MAX_BODY): Promise<unknown> {
         reject(new Error('invalid json'));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
-function send(res: ServerResponse, status: number, body: unknown): void {
+function send(res: ServerResponse, status: number, body: unknown, closeAfter = false): void {
   const text = JSON.stringify(body);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(text),
     'cache-control': 'no-store',
+    ...(closeAfter ? { connection: 'close' } : {}),
   });
-  res.end(text);
+  res.end(text, () => {
+    if (closeAfter) res.socket?.end();
+  });
 }
 
 /**
@@ -84,19 +99,50 @@ function send(res: ServerResponse, status: number, body: unknown): void {
  */
 /** 惰性初始化：dataFile 在 main() 里才算出来，模块加载时还没有路径可用。用 null 建 reader 会退化成永远读默认值，热载就静默失效了。 */
 
-let landingCache: string | null = null;
+type LandingLang = 'zh' | 'en';
+const landingCache: Partial<Record<LandingLang, string>> = {};
 
-function landingHtml(): string {
-  if (landingCache !== null) return landingCache;
+function landingHtml(lang: LandingLang): string {
+  if (landingCache[lang] !== undefined) return landingCache[lang]!;
+  const file = lang === 'en' ? './public/index.en.html' : './public/index.html';
   try {
-    landingCache = readFileSync(new URL('./public/index.html', import.meta.url), 'utf8');
+    landingCache[lang] = readFileSync(new URL(file, import.meta.url), 'utf8');
   } catch {
     // 文件没打包进去也不该让服务挂掉：给一句最小的话
-    landingCache =
-      '<!doctype html><meta charset="utf-8"><title>漂流瓶</title>' +
-      '<p style="font-family:sans-serif;padding:2rem">漂流瓶 · 中转服务。这里不提供网页界面。</p>';
+    landingCache[lang] = lang === 'en'
+      ? '<!doctype html><meta charset="utf-8"><title>Message in a Bottle</title>' +
+        '<p style="font-family:sans-serif;padding:2rem">Message in a Bottle · Relay Service. No web interface here.</p>'
+      : '<!doctype html><meta charset="utf-8"><title>漂流瓶</title>' +
+        '<p style="font-family:sans-serif;padding:2rem">漂流瓶 · 中转服务。这里不提供网页界面。</p>';
   }
-  return landingCache;
+  return landingCache[lang]!;
+}
+
+export function resolveLandingLang(reqUrl: string, acceptLanguage?: string | string[]): LandingLang {
+  const qIndex = reqUrl.indexOf('?');
+  if (qIndex >= 0) {
+    const langParam = new URLSearchParams(reqUrl.slice(qIndex + 1)).get('lang')?.trim().toLowerCase();
+    if (langParam === 'en' || langParam?.startsWith('en-')) return 'en';
+    if (langParam === 'zh' || langParam?.startsWith('zh-')) return 'zh';
+  }
+  const raw = Array.isArray(acceptLanguage) ? acceptLanguage.join(',') : acceptLanguage ?? '';
+  if (!raw.trim()) return 'zh';
+  const prefs = raw
+    .split(',')
+    .map((part, idx) => {
+      const [tagRaw, ...params] = part.split(';').map(s => s.trim());
+      const tag = (tagRaw ?? '').toLowerCase();
+      let q = 1;
+      for (const p of params) {
+        const m = /^q=([01](?:\.\d{1,3})?)$/i.exec(p);
+        if (m) q = Number(m[1]);
+      }
+      return { tag, q, idx };
+    })
+    .filter(p => p.tag && p.tag !== '*' && p.q > 0)
+    .sort((a, b) => b.q - a.q || a.idx - b.idx);
+  if (!prefs.length) return 'zh';
+  return prefs[0]!.tag.startsWith('zh') ? 'zh' : 'en';
 }
 
 function sendHtml(res: ServerResponse, status: number, html: string, headOnly = false): void {
@@ -105,6 +151,7 @@ function sendHtml(res: ServerResponse, status: number, html: string, headOnly = 
     'content-length': Buffer.byteLength(html),
     // 一页几乎不会变的说明，让浏览器和 Caddy 缓存几分钟就够了
     'cache-control': 'public, max-age=300',
+    'vary': 'Accept-Language',
     // 它只显示文字，不需要执行任何东西
     'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:",
     'x-content-type-options': 'nosniff',
@@ -128,7 +175,7 @@ function sendStatsJson(res: ServerResponse, headOnly = false): void {
   try {
     text = readFileSync(STATS_JSON, 'utf8');
   } catch {
-    send(res, 503, { error: 'not_ready', message: '还没有生成统计快照。' });
+    send(res, 503, { error: 'not_ready', detailCode: 'stats_not_ready', message: '还没有生成统计快照。' });
     return;
   }
   res.writeHead(200, {
@@ -191,9 +238,49 @@ function sendStatsJson(res: ServerResponse, headOnly = false): void {
     return `<div class="campaign"><a href="${escapeHtml(href)}" rel="noopener noreferrer">${label}</a></div>`;
   }
 
-  function renderSeaBlock(db: Db, at: number, tuning: Tuning): string {
+  const EN_MOON: Record<string, string> = {
+    new: 'New moon',
+    waxing_crescent: 'Waxing crescent',
+    first_quarter: 'First quarter',
+    waxing_gibbous: 'Waxing gibbous',
+    full: 'Full moon',
+    waning_gibbous: 'Waning gibbous',
+    last_quarter: 'Last quarter',
+    waning_crescent: 'Waning crescent',
+  };
+  const EN_VIS: Record<string, string> = {
+    clear: 'clear',
+    fair: 'fair',
+    mist: 'light mist',
+    fog: 'foggy',
+  };
+  function agoTextEn(diffMs: number): string {
+    const mins = Math.max(0, Math.floor(diffMs / 60_000));
+    if (mins < 5) return 'just now';
+    if (mins < 60) return `${mins} minutes ago`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours} hour${hours === 1 ? '' : 's'} ago`;
+    const days = Math.floor(hours / 24);
+    return `${days} day${days === 1 ? '' : 's'} ago`;
+  }
+
+  function renderSeaBlock(db: Db, at: number, tuning: Tuning, lang: LandingLang): string {
     const sea = seaStateAt(at);
     const t = db.tsunamiSummary();
+    if (lang === 'en') {
+      const tide = sea.tide.stateCode === 'slack' ? 'slack tide' : `${sea.tide.stateCode} tide`;
+      const waves =
+        t.count === 0
+          ? 'No bottle-losing waves have been recorded on this sea yet.'
+          : `${t.count} bottle-losing wave${t.count === 1 ? '' : 's'} recorded, most recently ${agoTextEn(at - (t.lastAt ?? at))}, carrying away ${t.totalLost} drifting bottle${t.totalLost === 1 ? '' : 's'} in total.`;
+      const campaign = renderCampaign(tuning.campaignLink, tuning.campaignTextI18n?.en || tuning.campaignText);
+      return (
+        `<div class="surprise"><b>Tideharbor Sea · Day ${sea.day}</b><br>` +
+        `Now ${tide}, level ${sea.tide.level}; ${sea.wind.dirCode} wind force ${sea.wind.level}; ` +
+        `${EN_MOON[sea.moon.code] ?? sea.moon.code}; visibility ${EN_VIS[sea.visibilityCode] ?? sea.visibilityCode}; water ${sea.waterTempC}°C.<br>${waves}</div>` +
+        campaign
+      );
+    }
     const tide = sea.tide.state === '平' ? '潮水很稳' : `${sea.tide.state}潮`;
     const waves =
       t.count === 0
@@ -209,9 +296,9 @@ function sendStatsJson(res: ServerResponse, headOnly = false): void {
       campaign
     );
   }
-  function landingPage(db: Db, at: number, tuning: Tuning): string {
-  return landingHtml().replace('<!--SEA-->', renderSeaBlock(db, at, tuning));
-}
+  function landingPage(db: Db, at: number, tuning: Tuning, lang: LandingLang): string {
+    return landingHtml(lang).replace('<!--SEA-->', renderSeaBlock(db, at, tuning, lang));
+  }
 
 export interface BottleServerOptions {
   /** 数据文件；`null` 是纯内存（测试用）。 */
@@ -307,14 +394,17 @@ export function createBottleServer(opts: BottleServerOptions): BottleServer {
 
       let body: unknown;
       if (method === 'POST') {
+        const limit = STATIONERY_PATHS.has(path) ? MAX_STATIONERY_BODY : MAX_BODY;
         try {
-          body = await readJson(req, STATIONERY_PATHS.has(path) ? MAX_STATIONERY_BODY : MAX_BODY);
+          body = await readJson(req, limit);
         } catch (error) {
+          const tooLarge = error instanceof Error && error.message === 'body too large';
           send(res, 400, {
             error: 'bad_request',
-            message:
-              error instanceof Error && error.message === 'body too large' ? '请求太大了。' : '请求体不是 JSON。',
-          });
+            detailCode: tooLarge ? 'body_too_large' : 'invalid_json',
+            ...(tooLarge ? { params: { maxBytes: limit } } : {}),
+            message: tooLarge ? '请求太大了。' : '请求体不是 JSON。',
+          }, tooLarge);
           return;
         }
       }
@@ -326,8 +416,9 @@ export function createBottleServer(opts: BottleServerOptions): BottleServer {
         // HEAD 也要认：`curl -I`、反代健康检查、部分浏览器预检都发 HEAD，
         // 落到 401 分支会让运维误判「服务挂了」。
         if ((method === 'GET' || method === 'HEAD') && (path === '/' || path === '/index.html')) {
+          const lang = resolveLandingLang(req.url ?? '/', req.headers['accept-language']);
           // 把「此刻的海」填进去：页面因此每天都不一样，但依然没有一行 JS
-          sendHtml(res, 200, landingPage(db, Date.now(), tuning.current()), method === 'HEAD');
+          sendHtml(res, 200, landingPage(db, Date.now(), tuning.current(), lang), method === 'HEAD');
           return;
         }
         // 大屏的数据源。和落地页一样是「纯静态一跳」：不认 token、不碰数据库。
@@ -348,7 +439,7 @@ export function createBottleServer(opts: BottleServerOptions): BottleServer {
         send(res, result.status, result.body);
       } catch (error) {
         opts.log?.(`请求处理失败 ${error instanceof Error ? error.name : 'unknown'}`);
-        send(res, 500, { error: 'internal', message: '海边出了点问题。' });
+        send(res, 500, { error: 'internal', detailCode: 'server_internal', message: '海边出了点问题。' });
       }
     })();
   });
@@ -367,7 +458,13 @@ export function createBottleServer(opts: BottleServerOptions): BottleServer {
         seeds.stop();
         clearInterval(noteSweep);
         server.closeAllConnections?.();
-        server.close(() => {void metrics.close().then(()=>{try{db.close();done();}catch(error){reject(error);}},reject);});
+        server.close(() => {
+          const at=Date.now();
+          void metrics.close().then(()=>{
+            try{if(opts.dataFile)db.recordDeparture(at);}
+            finally{db.close();}
+          }).then(done,reject);
+        });
       }),
   };
 }

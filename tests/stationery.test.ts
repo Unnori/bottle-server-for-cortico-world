@@ -151,9 +151,20 @@ describe('v2 多图排版的中央服务端链路', () => {
     const reply={v:2,decorations:[{doodle:'paper-plane',color:'#997755',placement:'center',size:'large'}]};
     expect(h.call('POST','/reply',b.token,{letterId:id,body:'风里有回音。',stationery:reply}).status).toBe(200);
     expect((h.call('GET','/mailbox',a.token).body as MailboxItem[])[0].stationery).toEqual((checkStationery(reply) as {value:unknown}).value);
-    // 失效信重投走同一个校验器，新 ID 不继承旧信的占用。
+    // 旧状态即使错标为海啸归档，也不能让已回复的原信再次漂流。
     const old=h.db.letters.find(l=>l.id===id)!;old.state='archived';old.archivedReason='tsunami';
-    expect(h.call('POST','/repost',a.token,{letterId:id,body:'落在纸上的风。',stationery:layout}).status).toBe(200);
+    expect(h.call('POST','/repost',a.token,{letterId:id,body:'落在纸上的风。',stationery:layout}).status).toBe(409);
+    // 另取一封未回复的失文信，验证重投仍走同一排版校验器。
+    const input={body:'另一阵风。',stationery:layout};
+    const other=h.call('POST','/throw',a.token,input);
+    expect(other.status).toBe(200);
+    const letterId=(other.body as {letterId:string}).letterId;
+    h.db.atomic(()=>{
+      const lost=h.db.editLetter(h.db.letterById(letterId)!);
+      lost.state='archived';lost.archivedReason='tsunami';lost.body='';delete lost.stationery;
+    });
+    expect(h.call('POST','/repost',a.token,{letterId,...input}).status).toBe(200);
+    expect(h.db.letters.at(-1)?.id).not.toBe(letterId);
     expect(h.db.letters.at(-1)?.stationery).toEqual(canonical.value);
   });
   it('非法子图整封拒收且不扣额度；多图和纸色都不落盘', () => {

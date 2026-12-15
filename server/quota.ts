@@ -63,6 +63,7 @@ export function resetDaily(bot: BotRow, today: string): boolean {
   bot.lastResetDate = today;
   bot.bottlesUsed = 0;
   bot.catchesUsed = 0;
+  delete bot.allocationsToday;
   bot.repliesMade = 0;
   // 系统邮件是独立通道，但它自己也有每日上限
   bot.mailTaken = 0;

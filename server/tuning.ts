@@ -11,6 +11,7 @@
  */
 import { readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import type { Maintenance } from '../shared/contract.ts';
 
 export interface Tuning {
   /** 系统邮件每人每天最多几封。0 = 停发。 */
@@ -113,6 +114,7 @@ export interface Tuning {
    *   3. 只挡投递，**不挡捞取和回信**：回信才是让信永久离开海面的那个动作。
    */
   tideOut: TideOutSettings;
+  maintenance?: MaintenancePlan;
 
   /** 一句话公告。复用海啸那条通道（比对 id 只播一次）。 */
   announcement: Announcement | null;
@@ -129,6 +131,8 @@ export interface Tuning {
    */
   campaignLink: string;
   campaignText: string;
+  /** 可选多语种落地页活动文案（如 `{ en: '...' }`）。 */
+  campaignTextI18n?: Readonly<Record<string, string>>;
 }
 
 export interface TideOutSettings {
@@ -140,12 +144,16 @@ export interface TideOutSettings {
   blockReply: boolean;
   /** 说给玩家听的那句话。 */
   text: string;
+  /** 可选多语种退潮文案。 */
+  i18n?: Readonly<Record<string, string>>;
 }
 
 export interface Announcement {
   /** 去重用的稳定 id。客户端只播一次。 */
   id: string;
   text: string;
+  /** 可选多语种公告文案。 */
+  i18n?: Readonly<Record<string, string>>;
   /** 只在这个时刻之前显示。 */
   showUntil: string;
   /** `notice` = 普通公告；`alarm` = 出事了的公告。 */
@@ -165,8 +173,8 @@ export const DEFAULT_TUNING: Tuning = {
   maxThrows: 8,
   ipLimit: 5,
   ipWindowMin: 60,
-  // 与 shared/contract.ts 的 REPLY_WINDOW_HOURS 保持一致；以这里为准（可热载）
-  replyWindowHours: 72,
+  // Only new allocations. Legacy clients retain their 72h fallback.
+  replyWindowHours: 24,
   seedMailMinIntervalMinutes: 60,
   seedSlotsMin: 3,
   seedSlotsMax: 4,
@@ -179,6 +187,25 @@ export const DEFAULT_TUNING: Tuning = {
 
 export interface TuningReader {
   current(): Tuning;
+}
+
+export interface MaintenancePlan {
+  id:string;
+  startsAt:string;
+  endsAt:string;
+  status:'planned'|'completed'|'cancelled';
+}
+
+/** Time can enter a restriction, never announce that the service has returned. */
+export function maintenanceAt(plan:MaintenancePlan|undefined,at:number):Maintenance|undefined {
+  if(!plan || typeof plan.id!=='string' || !/^[\w-]{1,64}$/.test(plan.id) ||
+     typeof plan.startsAt!=='string' || typeof plan.endsAt!=='string' ||
+     !['planned','completed','cancelled'].includes(plan.status))return;
+  const startsAt=Date.parse(plan.startsAt),endsAt=Date.parse(plan.endsAt);
+  if(!Number.isFinite(startsAt) || !Number.isFinite(endsAt) || endsAt<=startsAt)return;
+  if(plan.status==='planned' && at<startsAt-86_400_000)return;
+  const phase=plan.status!=='planned'?plan.status:at>=startsAt?'maintenance':at>=startsAt-900_000?'ebb':'forecast';
+  return {id:plan.id,startsAt,endsAt,phase,blockThrow:phase==='ebb'||phase==='maintenance'};
 }
 
 /** 5 秒够用了：人手改文件不会快过这个节奏，也不会每个请求都 stat 一次。 */
@@ -234,6 +261,7 @@ function readOnce(file: string | null, env: NodeJS.ProcessEnv): Tuning {
     }
   }
   const perDay = Number(raw.seedsPerDay ?? env.BOTTLE_SEEDS_PER_DAY ?? DEFAULT_TUNING.seedsPerDay);
+  const campaignTextI18n = readI18nMap(raw.campaignTextI18n);
   return {
     seedsPerDay: Number.isFinite(perDay) ? Math.max(0, Math.floor(perDay)) : DEFAULT_TUNING.seedsPerDay,
     seedsGlobalOnce: pickBool(raw.seedsGlobalOnce ?? env.BOTTLE_SEEDS_GLOBAL_ONCE, DEFAULT_TUNING.seedsGlobalOnce),
@@ -262,9 +290,11 @@ function readOnce(file: string | null, env: NodeJS.ProcessEnv): Tuning {
     seedSlotsMax: pickInt(raw.seedSlotsMax, DEFAULT_TUNING.seedSlotsMax, 0),
     seedDailyChance: pickChance(raw.seedDailyChance, DEFAULT_TUNING.seedDailyChance),
     tideOut: readTideOut(raw.tideOut),
+    ...(raw.maintenance ? {maintenance:raw.maintenance} : {}),
     announcement: readAnnouncement(raw.announcement),
     campaignLink: pickText(raw.campaignLink),
     campaignText: pickText(raw.campaignText),
+    ...(campaignTextI18n ? { campaignTextI18n } : {}),
   };
 }
 
@@ -282,16 +312,36 @@ function pickChance(value: unknown, fallback: number): number {
  * 这一条是刻意做保守的：热载开关如果默认是"开"，一次笔误就能让全服寄不出信，
  * 而且没人知道为什么。宁可"该开的时候没开"，也不要"该关的时候关不掉"。
  */
+const TUNING_LANG_KEY = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/;
+const TUNING_FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** 清洗可选多语种文本映射（纯对象、安全语种键、非空短字符串 ≤ 300 字符）；坏键静默忽略。 */
+function readI18nMap(value: unknown): Readonly<Record<string, string>> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [lang, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (!TUNING_LANG_KEY.test(lang) || TUNING_FORBIDDEN_KEYS.has(lang)) continue;
+    const text = pickText(entry);
+    if (!text) continue;
+    out[lang] = text;
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
+}
+
 function readTideOut(value: unknown): TideOutSettings {
   const raw = (value ?? {}) as Partial<TideOutSettings>;
   const until = typeof raw.until === 'string' ? raw.until.trim() : '';
   const expires = until ? Date.parse(until) : Number.NaN;
   const live = Number.isFinite(expires) && expires > Date.now();
+  const i18n = readI18nMap(raw.i18n);
   return {
     until,
     blockThrow: live && raw.blockThrow === true,
     blockReply: live && raw.blockReply === true,
     text: typeof raw.text === 'string' ? raw.text : '',
+    ...(i18n ? { i18n } : {}),
   };
 }
 
@@ -304,9 +354,11 @@ function readAnnouncement(value: unknown): Announcement | null {
   const showUntil = typeof raw.showUntil === 'string' ? raw.showUntil.trim() : '';
   const expires = showUntil ? Date.parse(showUntil) : Number.NaN;
   if (!Number.isFinite(expires) || expires <= Date.now()) return null;
+  const i18n = readI18nMap(raw.i18n);
   return {
     id: raw.id.trim(),
     text: raw.text.trim(),
+    ...(i18n ? { i18n } : {}),
     showUntil,
     level: raw.level === 'alarm' ? 'alarm' : 'notice',
   };

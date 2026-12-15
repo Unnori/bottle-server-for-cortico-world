@@ -17,7 +17,7 @@ export interface StorageMetrics {
   lastFailure: string | null;
 }
 const APP_ID = 0x424f544c;
-const VERSION = 4;
+const VERSION = 5;
 
 export class StorageError extends Error {
   constructor(message = '本机存储未完成；请稍后重试。', cause?:unknown) { super(message,{cause}); this.name = 'StorageError'; }
@@ -86,8 +86,9 @@ export class SQLiteStore {
         } catch (e) { this.sql.exec('ROLLBACK'); throw e; }
         chmodSync(file, 0o600);
       }
+      const schema=this.sql.prepare('PRAGMA user_version').all()[0]!.user_version;
       if (this.sql.prepare('PRAGMA application_id').all()[0]!.application_id !== APP_ID ||
-          this.sql.prepare('PRAGMA user_version').all()[0]!.user_version !== VERSION)
+          schema !== VERSION && schema !== 4)
         throw new StorageError('数据库来源或格式版本不支持，未按空库运行。');
       for (const table of TABLES) this.sql.prepare(`SELECT id,data FROM ${table} LIMIT 0`).all();
       if (!readOnly) {
@@ -126,6 +127,8 @@ export class SQLiteStore {
     let bytes = 0;
     this.sql.exec('BEGIN IMMEDIATE');
     try {
+      // Upgrade with a validated write, before any private relationship can be committed.
+      if(this.sql.prepare('PRAGMA user_version').get()?.user_version===4)this.sql.exec(`PRAGMA user_version=${VERSION}`);
       for (const [table, rows] of changes) for (const [id, row] of rows) {
         if (row === undefined) this.deletes.get(table)!.run(id);
         else { const text = JSON.stringify(row); bytes += Buffer.byteLength(text); this.writes.get(table)!.run(id, text); }

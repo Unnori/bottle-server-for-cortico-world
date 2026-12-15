@@ -6,18 +6,27 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  BODY_WEIGHT_MAX,
   MAX_THROWS,
-  NOTE_BODY_MAX,
   NOTE_TTL_MS,
+  NOTE_WEIGHT_MAX,
   REPLY_AUTO_SEND_MS,
+  TITLE_WEIGHT_MAX,
   type CatchRes,
   type DeadLetter,
   type DismissRes,
   type ErrorCode,
+  type ErrorDetailCode,
+  type HeldEnd,
+  type HeldSummary,
   type MailboxItem,
   type NoteRes,
+  type OriginalProof,
   type Quota,
   type ReceivedNote,
+  type ReplyDraftRes,
+  type ReplyLanding,
+  type ReplyLandingRequest,
   type TideOutRes,
 } from '../shared/contract.ts';
 import { checkBody, checkNote, checkTitle } from '../shared/text.ts';
@@ -25,10 +34,12 @@ import { checkStationery } from '../shared/stationery.ts';
 import { seaStateAt } from '../shared/tide.ts';
 import { dayStartMs, seedDayPlan, slotsArrived } from '../shared/seedSlots.ts';
 import { StorageError, type Db, type BotRow, type LetterRow } from './db.ts';
-import { replyProtectionUntil } from './deadlines.ts';
+import { clearReplyProtection, markReplied, originalDeadline, replyProtectionUntil, replyReceiptId, retireReplyDraft, stillHeld } from './deadlines.ts';
 import { computeQuota, resetDaily, rulesFromEnv, DEFAULT_RULES, type QuotaRules } from './quota.ts';
+import {OriginalReceipts,operationHash,successorId,throwId,validLookup,validOperation} from './original.ts';
+import {encountered,finishDrift,firstEncounterPick} from './drift.ts';
 import { SEED_FROM, type SeedLetter, type SeedStore } from './seeds.ts';
-import { makeTuningReader, type Tuning, type TuningReader } from './tuning.ts';
+import { makeTuningReader, maintenanceAt, type Tuning, type TuningReader } from './tuning.ts';
 
 const HOUR = 3_600_000;
 
@@ -54,7 +65,7 @@ export interface ApiOptions {
   random?: () => number;
   newToken?: () => string;
   newId?: (prefix: string) => string;
-  newPseudonym?: () => string;
+  newPseudonym?: (lang?: string) => string;
   /** 同一个 IP 每小时最多新建几个号（§2 的替代闸门）。 */
   ipLimit?: number;
   ipWindowMs?: number;
@@ -179,12 +190,59 @@ const NOUNS = [
  */
 const RESERVED_COMBOS = new Set(['千灯海图', '南汀浮田']);
 
+/**
+ * 英文栖潮海化名词库（v1.1 新增，仅当首次注册传入非中文 lang 时选用）。
+ * 同样遵循四条约定：词性对齐、只加不改、不碰居民角色名、两库不重词。
+ * 数量：80 × 80 × 9000 = 57,600,000 种；每对组合均满足 isPseudonym() ≤ 28 字符限制。
+ */
+const EN_ADJECTIVES = [
+  'SeaSalt', 'Lime', 'NorthIsle', 'WhiteWhale', 'FarHill', 'Tidal', 'FogLamp', 'Dune', 'Pine', 'Spruce',
+  'Amber', 'Mint', 'Starfield', 'Iron', 'Reef', 'Cotton', 'Cedar', 'Beacon', 'Rainy', 'NorthCape',
+  'Rusty', 'SouthShoal', 'Echo', 'Dusk', 'WestShore', 'OpenSea', 'EbbTide', 'FloodTide', 'HalfTide', 'NeapTide',
+  'DeepWater', 'Shallow', 'Whitecap', 'Windward', 'Misty', 'PaleFog', 'Ferry', 'OldPier', 'Brine', 'DampWood',
+  'Leaky', 'Driftwood', 'NightWatch', 'Patched', 'Faded', 'LateFerry', 'Unsent', 'FirstFrost', 'Leeward', 'Brass',
+  'Canvas', 'Linen', 'Cork', 'Porcelain', 'Enamel', 'Glass', 'Bamboo', 'Woven', 'WarmLamp', 'LightSnow',
+  'Drizzle', 'ClearPane', 'MorningDew', 'SeaBreeze', 'SouthWind', 'NorthWind', 'Dawn', 'Noon', 'Drowsy', 'Unhurried',
+  'Mossy', 'Moonlit', 'Starlit', 'Indigo', 'Ochre', 'Copper', 'Silver', 'WarmGold', 'Ivory', 'MistBlue',
+];
+
+const EN_NOUNS = [
+  'Postman', 'Sailor', 'Traveler', 'Courier', 'Ferryman', 'Keeper', 'Watchman', 'Sorter', 'Clerk', 'Apprentice',
+  'Mechanic', 'NetMender', 'Scavenger', 'Pilot', 'Painter', 'Tailor', 'Carpenter', 'Welder', 'Porter', 'Lineman',
+  'Lookout', 'Stallholder', 'Weatherman', 'TeaSeller', 'Islander', 'Mariner', 'Skipper', 'Wayfarer', 'Wanderer', 'Listener',
+  'Kite', 'SaltGrain', 'ClayJar', 'Seagull', 'Ticket', 'Seashell', 'Bubble', 'Pudding', 'PaperCrane', 'WindChime',
+  'Paperclip', 'SeaChart', 'Foghorn', 'Rowboat', 'Skiff', 'Buoy', 'Bell', 'Rope', 'Raincoat', 'Flashlight',
+  'Lantern', 'Compass', 'Bollard', 'Teacup', 'Thermos', 'Biscuit', 'Teapot', 'Paddle', 'Jetty', 'Gangplank',
+  'Wrench', 'Latch', 'Chain', 'Hammer', 'Pebble', 'Notebook', 'Pencil', 'Envelope', 'Keychain', 'Umbrella',
+  'Scarf', 'Boot', 'Button', 'Spool', 'Crate', 'Stamp', 'Ribbon', 'Bottle', 'Anchor', 'Moth',
+];
+
+const RESERVED_EN_COMBOS = new Set(['SouthShoal SeaChart']);
+
+function useEnglishPseudonym(lang: string | undefined): boolean {
+  if (!lang) return false;
+  const clean = lang.trim().toLowerCase();
+  if (!clean) return false;
+  return !clean.startsWith('zh');
+}
+
 function pick<T>(list: readonly T[], random: () => number): T {
   return list[Math.floor(random() * list.length) % list.length]!;
 }
 
-export function makePseudonym(random: () => number = Math.random): string {
+export function makePseudonym(random: () => number = Math.random, lang?: string): string {
   const digits = () => 1000 + Math.floor(random() * 9000);
+  if (useEnglishPseudonym(lang)) {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const a = pick(EN_ADJECTIVES, random);
+      const n = pick(EN_NOUNS, random);
+      if (RESERVED_EN_COMBOS.has(`${a} ${n}`)) continue;
+      return `${a} ${n}#${digits()}`;
+    }
+    const safePrefix = EN_ADJECTIVES[0]!;
+    const safeNoun = EN_NOUNS.find(noun => !RESERVED_EN_COMBOS.has(`${safePrefix} ${noun}`))!;
+    return `${safePrefix} ${safeNoun}#${digits()}`;
+  }
   // 撞上专名时有限次重抽，耗尽后使用安全组合，避免无限循环。
   for (let attempt = 0; attempt < 8; attempt++) {
     const a = pick(ADJECTIVES, random);
@@ -197,11 +255,44 @@ export function makePseudonym(random: () => number = Math.random): string {
   return `${safePrefix}${safeNoun}#${digits()}`;
 }
 
+/** 轻量内存级语种粗判（绝不落盘，仅用于未来海面演进预埋）。 */
+export function detectLetterLang(text: string): 'zh' | 'en' | 'other' {
+  let han = 0;
+  let latin = 0;
+  for (const ch of text) {
+    if (/\p{Script=Han}/u.test(ch)) han += 1;
+    else if (/[A-Za-z]/.test(ch)) latin += 1;
+  }
+  if (han >= 2 && han >= latin * 0.3) return 'zh';
+  if (latin >= 4 && latin > han * 2) return 'en';
+  if (han > 0 && latin === 0) return 'zh';
+  return 'other';
+}
+
 const ok = (body: unknown): ApiResponse => ({ status: 200, body });
-const fail = (status: number, error: ErrorCode, message: string): ApiResponse => ({
+const fail = (
+  status: number,
+  error: ErrorCode,
+  message: string,
+  detailCode?: ErrorDetailCode,
+  params?: Readonly<Record<string, string | number>>,
+  i18n?: Readonly<Record<string, string>>,
+): ApiResponse => ({
   status,
-  body: { error, message },
+  body: {
+    error,
+    message,
+    ...(detailCode ? { detailCode } : {}),
+    ...(params && Object.keys(params).length ? { params } : {}),
+    ...(i18n && Object.keys(i18n).length ? { i18n } : {}),
+  },
 });
+
+function bodyDetailCode(reason: string | undefined): ErrorDetailCode {
+  if (reason === 'empty') return 'body_empty';
+  if (reason === 'too_long') return 'body_too_long';
+  return 'body_not_string';
+}
 
 function asObject(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -209,14 +300,30 @@ function asObject(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function replyOwner(bot:BotRow):string {
+  return sha256('reply-landing:'+bot.clientHash);
+}
+
+function validLanding(value:unknown,bot:BotRow):value is ReplyLandingRequest {
+  const input=asObject(value);
+  const id=(v:unknown)=>typeof v==='string' && v.length<=256 && !!v.trim();
+  return !!input && input.owner===replyOwner(bot) &&
+    (input.privateReplies===undefined || typeof input.privateReplies==='boolean') &&
+    Array.isArray(input.acks) && input.acks.length<=100 && input.acks.every(item=>{
+      const ack=asObject(item);
+      return ack && Object.keys(ack).length===2 && id(ack.letterId) && id(ack.replyId);
+    });
+}
+
 export function createApi(db: Db, options: ApiOptions = {}): Api {
+  const originals=new OriginalReceipts(db);
   let rules = options.rules ?? rulesFromEnv();
   const now = options.now ?? (() => Date.now());
   const random = options.random ?? Math.random;
   const timeZone = options.timeZone ?? process.env.BOTTLE_TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC';
   const newToken = options.newToken ?? (() => randomBytes(24).toString('base64url'));
   const newId = options.newId ?? ((prefix: string) => `${prefix}_${randomBytes(8).toString('hex')}`);
-  const newPseudonym = options.newPseudonym ?? (() => makePseudonym(random));
+  const newPseudonym = options.newPseudonym ?? ((lang?: string) => makePseudonym(random, lang));
   // 限流参数（每 IP 几个号 / 窗口多长）现在是热载的，见 noteRegistration()。
   // 不再写成常量：这个数以前写死 3，配合「反代后所有请求都来自 127.0.0.1」，
   // 等于把全服新用户挡在每小时 3 个——调它不该再付一次重启。
@@ -225,6 +332,11 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
   const seedChannel = options.seedChannel ?? 'catch';
   const tuning = options.tuning ?? makeTuningReader(null);
   const currentTuning = (): Tuning => tuning.current();
+  const throwTide=()=>{
+    const t=currentTuning(),plan=maintenanceAt(t.maintenance,now());
+    return plan?.blockThrow && !t.tideOut.blockThrow
+      ? {...t.tideOut,blockThrow:true,until:new Date(plan.endsAt).toISOString()} : t.tideOut;
+  };
 
   /**
    * 把配额参数也接上热载。
@@ -297,17 +409,26 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
     // 漏掉任何一个都会让客户端拿到不一致的窗口。
     return {
       ...computeQuota(bot, db.poolSizeFor(bot), rules),
+      original_v: 1,
+      parent_v:1,
+      firstCatch:bot.firstCatch===true,
+      maintenance:maintenanceAt(currentTuning().maintenance,now()),
       reply_window_hours: currentTuning().replyWindowHours,
       reply_draft_hold: true,
       stationery: 1,
       stationery_layout: 2,
+      text_limit_v: 2,
     };
   }
 
-  /** 让一封捞起来的信回海。扔回海里算一次；72 小时超时不算。 */
+  /** 让一封捞起来的信回海。到期不记裂缝。 */
   function toSea(letter: LetterRow): void {
     db.editLetter(letter);
-    delete letter.replyDraftKey;delete letter.replyDraftDueAt;
+    if (letter.tsunamiAt !== undefined) {
+      db.closeLostHold(letter);
+      return;
+    }
+    clearReplyProtection(letter);
     // 正文没了的信不能回海：`poolFor` 要求 body 非空，所以它谁都捞不到，
     // 却会一直算在「漂着」里，把那个数字撑得虚高——这就是僵尸信。收掉它。
     if (!letter.body) {
@@ -319,6 +440,7 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
       return;
     }
     letter.state = 'floating';
+    letter.floatingSince=now();
     letter.catcherHash = null;
     letter.caughtAt = null;
     letter.replyWindowUntil = null;
@@ -329,7 +451,7 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
   /** 裂开沉底：不再出现在任何人的海里。 */
   function sink(letter: LetterRow): void {
     db.editLetter(letter);
-    delete letter.replyDraftKey;delete letter.replyDraftDueAt;
+    clearReplyProtection(letter);
     letter.state = 'archived';
     letter.archivedReason = 'sunk';
     letter.catcherHash = null;
@@ -342,17 +464,11 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
     let changed = db.pruneNotes(at);
     for (const letter of db.dueLetters(at)) {
       const hadDraft = letter.replyDraftKey !== undefined || letter.replyDraftDueAt !== undefined;
-      const protectedDraft = at < (replyProtectionUntil(letter)??0);
-      if (hadDraft && !protectedDraft) {
-        db.editLetter(letter);
-        delete letter.replyDraftKey;
-        delete letter.replyDraftDueAt;
+      if (hadDraft && at >= (replyProtectionUntil(letter)??0)) {
+        retireReplyDraft(db.editLetter(letter),at);
         changed = true;
       }
-      // 旧版共读留下的 null 窗口不能让失效草稿重新变成无限期占用。
-      const returnDue = letter.replyWindowUntil !== null && letter.replyWindowUntil <= at;
-      const missingWindow = hadDraft && (letter.replyWindowUntil === null || !Number.isFinite(letter.replyWindowUntil));
-      if (letter.state === 'caught' && !protectedDraft && (returnDue || missingWindow)) {
+      if (letter.state === 'caught' && !stillHeld(letter,at)) {
         toSea(letter);
         changed = true;
       }
@@ -369,7 +485,7 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
     const body = asObject(req.body);
     const hash = typeof body?.hash === 'string' ? body.hash.trim().toLowerCase() : '';
     if (!/^[0-9a-f]{64}$/.test(hash)) {
-      return fail(400, 'bad_request', 'register 需要 hash(clientId) 的 sha256 十六进制。');
+      return fail(400, 'bad_request', 'register 需要 hash(clientId) 的 sha256 十六进制。', 'invalid_register_hash');
     }
 
     const existing = db.botByClientHash(hash);
@@ -387,17 +503,21 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
         429,
         'rate_limited',
         `同一个地址 ${cap.windowMin} 分钟内最多新开 ${cap.limit} 个号。`,
+        'register_rate_limited',
+        { windowMin: cap.windowMin, limit: cap.limit },
       );
     }
 
     const token = newToken();
     const today = dayIn(timeZone, now());
+    const lang = typeof body?.lang === 'string' ? body.lang.trim() : undefined;
     const bot: BotRow = {
       tokenHash: sha256(token),
       clientHash: hash,
-      pseudonym: newPseudonym(),
+      pseudonym: newPseudonym(lang),
       createdAt: now(),
       lastResetDate: today,
+      firstCatch:true,
       bottlesUsed: 0,
       catchesUsed: 0,
       repliesMade: 0,
@@ -408,42 +528,73 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
     return ok({ token, pseudonym: bot.pseudonym });
   }
 
-  function handleThrow(req: ApiRequest, bot: BotRow): ApiResponse {
+  function handleThrow(req: ApiRequest, bot: BotRow, parent=false): ApiResponse {
     const at = now();
     resetDaily(bot, dayIn(timeZone, at));
+    const payload = asObject(req.body);
+    const original=asObject(payload?.original),owner=replyOwner(bot);
+    if((parent || payload?.original!==undefined) && (!original || original.owner!==owner || !validOperation(original.operation) ||
+       (parent ? original.writer!=='parent' : original.writer!=='bot' && original.writer!=='bridge')))
+      return fail(400,'bad_request','新信核对信息不完整。','original_unverified');
+    const operation=original?.operation as string|undefined;
+    const stableId=operation && throwId(owner,operation);
+    if(stableId){
+      const previous=db.letterById(stableId);
+      if(previous){
+        if(previous.authorHash!==bot.clientHash || !previous.originalKey || previous.originalWriter!==original?.writer)
+          return fail(409,'conflict','无法核对原件。','original_unverified');
+        return ok({ok:true,letterId:previous.id,quota:quotaFor(bot),repeated:true,delivery:originals.delivery(previous,owner,operation)});
+      }
+    }
 
-    // 退潮：只在准备重启前开，把海面清空用。它不是错误，是世界里的事。
-    // 注意顺序——**在扣额度之前**拦下来：没寄出去就不该扣瓶子。
-    const tide = currentTuning().tideOut;
+    // Existing operations remain queryable during the short embargo.
+    const tide = throwTide();
     if (tide.blockThrow) {
       return ok({
         ok: false,
         reason: 'tide_out',
         text: tide.text || '海面正在退潮，先别投递。',
+        ...(tide.i18n ? { i18n: tide.i18n } : {}),
         quota: quotaFor(bot),
         until: tide.until || null,
       } satisfies TideOutRes);
     }
 
     if (quotaFor(bot).bottles_left <= 0) {
-      return fail(429, 'no_bottle', '今天的瓶子用完了。');
+      return fail(429, 'no_bottle', '今天的瓶子用完了。', 'quota_no_bottle');
     }
 
-    const payload = asObject(req.body);
-    const heading = payload?.topic === undefined ? null : checkTitle(payload.topic);
-    if (heading && !heading.ok) return fail(400, 'bad_request', '标题应为 1—20 字的单行文本。');
-    const parsed = checkBody(payload?.body);
-    if (!parsed.ok) return fail(400, 'bad_request', bodyProblem(parsed.reason, parsed.chars));
+    const heading = payload?.topic === undefined ? null : checkTitle(payload.topic, 'weighted');
+    if (heading && !heading.ok) {
+      return fail(400, 'bad_request', '标题应为 1—20 字的单行文本。', 'title_invalid', { max: TITLE_WEIGHT_MAX });
+    }
+    const parsed = checkBody(payload?.body, 'weighted');
+    if (!parsed.ok) {
+      return fail(
+        400,
+        'bad_request',
+        bodyProblem(parsed.reason, parsed.weight),
+        bodyDetailCode(parsed.reason),
+        parsed.reason === 'too_long' ? { max: BODY_WEIGHT_MAX, actual: parsed.weight, mode: 'weighted' } : undefined,
+      );
+    }
 
     // 信纸与正文同属信件内容：只活在内存里，落盘与备份都剔除。不合格就整封拒收，不替人改画。
     const decor = checkStationery(payload?.stationery);
-    if (!decor.ok) return fail(400, 'bad_request', decor.reason);
+    if (!decor.ok) {
+      return fail(400, 'bad_request', decor.reason, 'stationery_invalid', { reasonCode: decor.reasonCode, ...decor.params });
+    }
     const stationery = decor.value;
 
+    const id=stableId || newId('l');
     const letter: LetterRow = {
-      id: newId('l'),
+      id,
+      ...(original ? {originalVersion:1,originalRoot:id,originalKey:originals.key,originalWriter:original.writer as OriginalProof['writer']} : {}),
+      ...(parent?{privateReply:true}:{}),
+      floatingSince:at,
       authorHash: bot.clientHash,
       body: parsed.body,
+      lang: detectLetterLang(parsed.body),
       ...(heading ? { topic: heading.title } : {}),
       ...(stationery ? { stationery } : {}),
       createdAt: at,
@@ -457,7 +608,20 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
     db.addLetter(letter);
     bot.bottlesUsed += 1;
 
-    return ok({ ok: true, quota: quotaFor(bot), letterId: letter.id });
+    return ok({ ok: true, quota: quotaFor(bot), letterId: letter.id,
+      ...(operation?{delivery:originals.delivery(letter,owner,operation)}:{}) });
+  }
+
+  function heldSummary(letter: LetterRow): HeldSummary {
+    const until = originalDeadline(letter), protection = replyProtectionUntil(letter);
+    return {
+      letterId: letter.id, from: pseudonymOf(letter.authorHash),
+      windowUntil: until ? new Date(until).toISOString() : null,
+      ...(letter.caughtAt !== null && Number.isFinite(new Date(letter.caughtAt).getTime())
+        ? { caughtAt: new Date(letter.caughtAt).toISOString() } : {}),
+      ...(letter.tsunamiAt !== undefined ? { offshore: true } : {}),
+      ...(protection ? { protectedUntil: new Date(protection).toISOString() } : {}),
+    };
   }
 
   function handleCatch(req: ApiRequest, bot: BotRow): ApiResponse {
@@ -469,9 +633,7 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
       (letter) => letter.state === 'caught' && letter.catcherHash === bot.clientHash,
     );
     if (held) {
-      const res: CatchRes = { empty: true, reason: 'holding', quota,
-        held: { letterId: held.id, from: pseudonymOf(held.authorHash),
-          windowUntil: held.replyWindowUntil === null ? null : new Date(held.replyWindowUntil).toISOString(), caughtAt: new Date(held.caughtAt!).toISOString() } };
+      const res: CatchRes = { empty: true, reason: 'holding', quota, held: heldSummary(held) };
       return ok(res);
     }
     if (quota.catches_left <= 0) {
@@ -481,20 +643,25 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
 
     const pool = poolFor(bot);
     if (pool.length > 0) {
-      const letter = db.editLetter(pick(pool, random));
+      const letter = db.editLetter(firstEncounterPick(pick(pool,random),pool,at,random));
+      finishDrift(letter,at);
       letter.state = 'caught';
       letter.catcherHash = bot.clientHash;
       letter.caughtAt = at;
+      letter.unservedDay=bot.lastResetDate;
+      bot.firstCatch=false;
       // 回信窗口走热载（见 tuning.replyWindowHours）：这个数直接决定海面有多厚。
       // 注意只影响**此刻新捞到的信**——已捞走的信窗口早就写死了，改参数不追溯。
       letter.replyWindowUntil = at + currentTuning().replyWindowHours * HOUR;
       letter.deliveredCount += 1;
+      bot.allocationsToday=(bot.allocationsToday??0)+1;
       bot.catchesUsed += 1;
 
       const res: CatchRes = {
         empty: false,
         letterId: letter.id,
         from: pseudonymOf(letter.authorHash),
+        caughtAt: new Date(at).toISOString(),
         windowUntil: new Date(letter.replyWindowUntil).toISOString(),
         quota: quotaFor(bot),
       };
@@ -626,19 +793,32 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
 
   function handleSync(req:ApiRequest,bot:BotRow):ApiResponse {
     const input=asObject(req.body);
+    const landing=input?.replyLanding;
+    const lookup=input?.originals;
     if(!input || input.receiveSystemMail!==undefined && typeof input.receiveSystemMail!=='boolean' ||
+      lookup!==undefined && !validLookup(lookup,replyOwner(bot)) ||
+      landing!==undefined && !validLanding(landing,bot) ||
+      input.heldLetterId!==undefined && (typeof input.heldLetterId!=='string'||!input.heldLetterId||input.heldLetterId.length>256) ||
       input.systemMailAck!==undefined && (typeof input.systemMailAck!=='string'||input.systemMailAck.length>256) ||
       input.noteAcks!==undefined && (!Array.isArray(input.noteAcks)||input.noteAcks.length>100||input.noteAcks.some(id=>typeof id!=='string'||!id||id.length>256)))
-      return fail(400,'bad_request','同步参数不正确。');
+      return fail(400,'bad_request','同步参数不正确。','sync_invalid');
     const acknowledgements:string[]=[];
     // Validate all ownership before any acknowledgement can change a row.
     for(const id of (input.noteAcks??[]) as string[]) {
       const note=db.noteById(id);
-      if(note && (note.toHash!==bot.clientHash || note.deliverAt===null))return fail(409,'conflict','纸条尚不能确认。');
+      if(note && (note.toHash!==bot.clientHash || note.deliverAt===null))return fail(409,'conflict','纸条尚不能确认。','note_ack_unopened');
     }
     if(typeof input.systemMailAck==='string') {
-      if(!db.hasSeedUse(input.systemMailAck,bot.clientHash))return fail(409,'conflict','系统信尚不能确认。');
+      if(!db.hasSeedUse(input.systemMailAck,bot.clientHash))return fail(409,'conflict','系统信尚不能确认。','system_mail_ack_invalid');
       if(bot.pendingSystemMailId===input.systemMailAck){delete bot.pendingSystemMailId;delete bot.pendingSystemMailAt;}
+    }
+    // A stale pair must neither acknowledge another reply nor stall unrelated mail.
+    for(const {letterId,replyId} of landing?.acks??[]){
+      const letter=db.letterById(letterId);
+      if(letter?.authorHash!==bot.clientHash || letter.state!=='replied' ||
+          letter.privateReply && !landing?.privateReplies)continue;
+      const reply=db.replyFor(letterId);
+      if(reply?.id===replyId && !reply.landed)db.editReply(reply).landed=true;
     }
     for(const id of (input.noteAcks??[]) as string[]) {
       const note=db.noteById(id);if(note)db.removeNote(note);acknowledgements.push(id);
@@ -652,7 +832,8 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
         const seed=seeds!.get(bot.pendingSystemMailId)!;
         systemMail={empty:false,letterId:seed.id,from:SEED_FROM,at:new Date(bot.pendingSystemMailAt!).toISOString(),
           remainingToday:Math.max(0,currentTuning().seedsPerDay-(bot.mailTaken??0)),body:seed.body,
-          ...(seed.signature?{signature:seed.signature}:{}),...(seed.topic?{topic:seed.topic}:{}),seed:true};
+          ...(seed.signature?{signature:seed.signature}:{}),...(seed.topic?{topic:seed.topic}:{}),
+          ...(seed.i18n?{translations:seed.i18n}:{}),seed:true};
       } else {
         const result=handleMailTake(req,bot);
         const mail=result.body as import('../shared/contract.ts').MailTakeRes;
@@ -665,8 +846,36 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
         }
       }
     }
-    return ok({syncVersion:1,quota:handleQuota(req,bot).body,mailbox:handleMailbox(req,bot).body,
+    const heldEnd = heldEndFor(bot, input.heldLetterId);
+    const id=input.heldLetterId;
+    const slot=typeof id==='string'?db.letterById(id):undefined;
+    const active=slot?.state==='caught' && slot.catcherHash===bot.clientHash;
+    const protection=active?replyProtectionUntil(slot):undefined;
+    return ok({syncVersion:1, ...(heldEnd ? {heldEnd} : {}),
+      ...(typeof id==='string'?{holding:{id,active,...(protection?{protectedUntil:new Date(protection).toISOString()}:{})}}:{}),
+      ...(lookup?{originals:originals.lookup(bot.clientHash,lookup)}:{}),
+      quota:handleQuota(req,bot).body,...mailboxFor(bot,landing),
       notes:handleNotes(req,bot).body,systemMail,noteAcks:acknowledgements});
+  }
+
+  function holdingOutcome(letter: LetterRow): HeldEnd['outcome'] | undefined {
+    if (letter.state === 'replied') return 'replied';
+    if (letter.state === 'archived' && letter.archivedReason === 'tsunami' && letter.tsunamiAt !== undefined)
+      return letter.offshoreReturned ? 'returned' : 'expired';
+  }
+
+  function heldEndFor(bot: BotRow, id: unknown): HeldEnd | undefined {
+    const letter = typeof id === 'string' ? db.letterById(id) : undefined;
+    if (!letter || letter.catcherHash !== bot.clientHash) return;
+    const outcome = holdingOutcome(letter);
+    if (outcome) return {id:letter.id, outcome};
+  }
+
+  /** An action can lose a race after the last sync. Keep legacy errors and bind the result to the holder. */
+  function holdingResult(req: ApiRequest, bot: BotRow, result: ApiResponse): ApiResponse {
+    if (result.status !== 404 && result.status !== 409 && result.status !== 429) return result;
+    const heldEnd = heldEndFor(bot, asObject(req.body)?.letterId);
+    return heldEnd ? {status:result.status, body:{...asObject(result.body), heldEnd}} : result;
   }
 
   function handleLetter(req: ApiRequest, bot: BotRow, letterId: string): ApiResponse {
@@ -674,26 +883,29 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
     if (!letter) {
       const seed = seeds?.get(letterId);
       if (seed) return handleSeedLetter(bot, seed);
-      return fail(404, 'not_found', '没有这一封。');
+      return fail(404, 'not_found', '没有这一封。', 'letter_not_found');
     }
     if (letter.catcherHash !== bot.clientHash) {
-      return fail(404, 'not_found', '没有这一封。');
+      return fail(404, 'not_found', '没有这一封。', 'letter_not_found');
     }
-    // 先判「还在不在」再判「是什么状态」：已归档或正文已失的，对拿着它的人来说
-    // 都是同一件事——这封信没了。返回 410 而不是 404，客户端才能说「字被海带走了」。
+    // 失文不等于失权。不能给仍持有的旧端返回 gone/not_found。
+    if (letter.state === 'caught' && letter.tsunamiAt !== undefined) {
+      return fail(409, 'holding', '海边已无原文，仍可用已保存的原信回信。');
+    }
     if (letter.state === 'archived' || !letter.body) {
-      return fail(410, 'gone', '这一封的字已经被海啸带走了。');
+      return fail(410, 'gone', '这一封的字已经被海啸带走了。', 'letter_gone_tsunami');
     }
     if (letter.state !== 'caught' && letter.state !== 'replied') {
-      return fail(404, 'not_found', '这一封已经不在你手上了。');
+      return fail(404, 'not_found', '这一封已经不在你手上了。', 'letter_not_held');
     }
+    if(letter.unservedDay)delete db.editLetter(letter).unservedDay;
     return ok({ body: letter.body, from: pseudonymOf(letter.authorHash), ...(letter.topic ? { topic: letter.topic } : {}), ...(letter.stationery ? { stationery: letter.stationery } : {}) });
   }
 
   /** 种子的正文在文件里，海啸淹不掉；但只有捞到过它的人能取。 */
   function handleSeedLetter(bot: BotRow, seed: SeedLetter): ApiResponse {
     if (!db.hasSeedUse(seed.id, bot.clientHash)) {
-      return fail(404, 'not_found', '你还没捞到这一封。');
+      return fail(404, 'not_found', '你还没捞到这一封。', 'seed_not_taken');
     }
     return ok({
       body: seed.body,
@@ -701,6 +913,7 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
       seed: true,
       ...(seed.signature ? { signature: seed.signature } : {}),
       ...(seed.topic ? { topic: seed.topic } : {}),
+      ...(seed.i18n ? { translations: seed.i18n } : {}),
     });
   }
 
@@ -714,47 +927,91 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
     // 不设的话每人每天能消灭 10 封、只补 5 封，海会一直很薄，漂流就退化成即时通讯。
     const draftKey=typeof payload?.draftKey==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(payload.draftKey)?payload.draftKey:'';
     const reserved=db.letterById(letterId),prior=db.replyFor(letterId);
-    const replyId=draftKey?'r_'+sha256('reply:'+letterId+':'+draftKey).slice(0,32):'';
+    const replyId=draftKey?replyReceiptId(letterId,draftKey):'';
     if(reserved?.catcherHash===bot.clientHash&&reserved.state==='replied'&&prior&&replyId===prior.id)return ok({ok:true,quota:quotaFor(bot)});
+    if(draftKey && reserved?.catcherHash===bot.clientHash && reserved.state==='replied')
+      return fail(409,'conflict','一封信只能回一次。','already_replied');
     // 明确失去占用时优先报失效，不能被额度错误掩盖而让客户端无限补寄。
     if(draftKey&&(!reserved||reserved.catcherHash!==bot.clientHash||reserved.state!=='caught'&&reserved.state!=='replied'))
-      return fail(404,'not_found','这一封已经不在你手上了。');
-    if (bot.repliesMade >= (rules.replyCap ?? DEFAULT_RULES.replyCap ?? 3) && !(reserved?.catcherHash===bot.clientHash&&draftKey&&reserved.replyDraftKey===draftKey)) {
+      return fail(404,'not_found','这一封已经不在你手上了。','letter_not_held');
+    // A longer ordinary window still permits manual replies, never an obsolete scheduled send.
+    if(reserved?.catcherHash===bot.clientHash && reserved.state==='caught' &&
+       (payload?.requireReservation===true || reserved.closedReplyIds?.includes(replyId))){
+      if(!reserved.replyDraftKey)return fail(409,'holding','预约已结束，原信仍在手中。');
+      if(reserved.replyDraftKey!==draftKey)return fail(409,'conflict','已有另一份确认待寄的回信稿，请刷新信箱。','reply_draft_conflict');
+    }
+    const replyCap = rules.replyCap ?? DEFAULT_RULES.replyCap ?? 3;
+    if (bot.repliesMade >= replyCap && !(reserved?.catcherHash===bot.clientHash&&draftKey&&reserved.replyDraftKey===draftKey)) {
       return fail(
         429,
         'no_reply',
-        `今天的回信额度用完了（${rules.replyCap ?? DEFAULT_RULES.replyCap} 封）。明天再来。`,
+        `今天的回信额度用完了（${replyCap} 封）。明天再来。`,
+        'quota_no_reply',
+        { cap: replyCap },
       );
     }
     // 海边邮局不回信（§13.7）：不做一条「回了也没人看」的假状态机
     if (seeds?.get(letterId)) {
-      return fail(409, 'seed_no_reply', '这一封来自海边邮局，它不会回信。');
+      return fail(409, 'seed_no_reply', '这一封来自海边邮局，它不会回信。', 'seed_no_reply');
     }
     const letter = db.letterById(letterId);
-    if (!letter || letter.catcherHash !== bot.clientHash) return fail(404, 'not_found', '没有这一封。');
+    if (!letter || letter.catcherHash !== bot.clientHash) return fail(404, 'not_found', '没有这一封。', 'letter_not_found');
     if (letter.state === 'replied' || db.replyFor(letter.id)) {
-      return fail(409, 'conflict', '一封信只能回一次。');
+      return fail(409, 'conflict', '一封信只能回一次。', 'already_replied');
     }
-    if (letter.state !== 'caught') return fail(404, 'not_found', '这一封已经不在你手上了。');
+    if (letter.state !== 'caught') return fail(404, 'not_found', '这一封已经不在你手上了。', 'letter_not_held');
 
     const tide = currentTuning().tideOut;
-    if (tide.blockReply) return fail(409, 'conflict', tide.text || '海面正在退潮，回信暂未寄出，请稍后再试。');
+    if (tide.blockReply) {
+      return fail(
+        409,
+        'conflict',
+        tide.text || '海面正在退潮，回信暂未寄出，请稍后再试。',
+        'tide_out_reply',
+        tide.until ? { until: tide.until } : undefined,
+        tide.i18n,
+      );
+    }
 
-    const parsed = checkBody(payload?.body);
-    if (!parsed.ok) return fail(400, 'bad_request', bodyProblem(parsed.reason, parsed.chars));
+    const parsed = checkBody(payload?.body, 'weighted');
+    if (!parsed.ok) {
+      return fail(
+        400,
+        'bad_request',
+        bodyProblem(parsed.reason, parsed.weight),
+        bodyDetailCode(parsed.reason),
+        parsed.reason === 'too_long' ? { max: BODY_WEIGHT_MAX, actual: parsed.weight, mode: 'weighted' } : undefined,
+      );
+    }
 
     const decor = checkStationery(payload?.stationery);
-    if (!decor.ok) return fail(400, 'bad_request', decor.reason);
+    if (!decor.ok) {
+      return fail(400, 'bad_request', decor.reason, 'stationery_invalid', { reasonCode: decor.reasonCode, ...decor.params });
+    }
     const stationery = decor.value;
 
-    if(letter.replyDraftKey&&letter.replyDraftKey!==draftKey)return fail(409,'conflict','已有另一份确认待寄的回信稿，请刷新信箱。');
+    if(letter.replyDraftKey&&letter.replyDraftKey!==draftKey)return fail(409,'conflict','已有另一份确认待寄的回信稿，请刷新信箱。','reply_draft_conflict');
     const reply={ id: replyId||newId('r'), letterId: letter.id, body: parsed.body, ...(stationery ? { stationery } : {}), createdAt: at };
     db.addReply(reply);
-    db.editLetter(letter);
-    letter.state = 'replied';
-    delete letter.replyDraftKey;delete letter.replyDraftDueAt;
+    markReplied(db.editLetter(letter));
     bot.repliesMade += 1;
     return ok({ ok: true, quota: quotaFor(bot) });
+  }
+
+  /** Legacy /keep and /dismiss with an ID are explicit. Modern clients also match the state shown. */
+  function checkReturn(req: ApiRequest, bot: BotRow, letter: LetterRow): ApiResponse | undefined {
+    const expected = asObject(req.body)?.offshore;
+    const offshore = letter.tsunamiAt !== undefined;
+    if (expected !== undefined && expected !== offshore && (letter.state === 'caught' || letter.offshoreReturned))
+      return fail(409,'holding','持有状态有变化，请重新查看信箱后确认。');
+    if (letter.state === 'archived' && letter.archivedReason === 'tsunami' && letter.offshoreReturned) {
+      return ok({ok:true, offshore:true, throws:letter.throws, counted:false, sank:false, quota:quotaFor(bot)});
+    }
+    if (letter.state !== 'caught') return;
+    if (letter.replyDraftKey) return fail(409,'conflict','这封信已有待寄回信，请先处理回信稿。','reply_draft_conflict');
+    if (!offshore) return;
+    db.closeLostHold(letter,true);
+    return ok({ok:true, offshore:true, throws:letter.throws, counted:false, sank:false, quota:quotaFor(bot)} satisfies DismissRes);
   }
 
   function handleDismiss(req: ApiRequest, bot: BotRow): ApiResponse {
@@ -783,6 +1040,8 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
         const res: DismissRes = { ok: true, quota: quotaFor(bot), throws: 0, sank: false, counted: false };
         return ok(res);
       }
+      if (orphan.tsunamiAt !== undefined || orphan.replyDraftKey)
+        return fail(409,'holding','这封信仍在手里，请先核对原信和待寄回信。');
       toSea(orphan);
 
       const res: DismissRes = { ok: true, quota: quotaFor(bot), throws: orphan.throws, sank: false, counted: false };
@@ -792,13 +1051,17 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
     const seed = seeds?.get(letterId);
     if (seed) {
       // 种子是文件里的信，不会裂也不会沉；「收好」只是本地把手里的那封放下
-      if (!db.hasSeedUse(seed.id, bot.clientHash)) return fail(404, 'not_found', '你还没捞到这一封。');
+      if (!db.hasSeedUse(seed.id, bot.clientHash)) return fail(404, 'not_found', '你还没捞到这一封。', 'seed_not_taken');
       const res: DismissRes = { ok: true, quota: quotaFor(bot), throws: 0, sank: false, seed: true };
       return ok(res);
     }
     const letter = db.letterById(letterId);
+    if (letter?.catcherHash === bot.clientHash) {
+      const result = checkReturn(req, bot, letter);
+      if (result) return result;
+    }
     if (!letter || letter.state !== 'caught' || letter.catcherHash !== bot.clientHash) {
-      return fail(404, 'not_found', '没有这一封。');
+      return fail(404, 'not_found', '没有这一封。', 'letter_not_found');
     }
 
     // 「今天回信额度用完了，只能扔回去」不是不想回，所以**不消耗瓶子的寿命**。
@@ -820,15 +1083,25 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
     return ok(res);
   }
 
-  function handleMailbox(_req: ApiRequest, bot: BotRow): ApiResponse {
+  function mailboxFor(bot: BotRow, request?: ReplyLandingRequest) {
     const items: MailboxItem[] = [];
+    const owner=replyOwner(bot);
+    const landing:ReplyLanding|undefined=request ? {owner,states:[],floating:[]} : undefined;
     for (const letter of db.lettersByAuthor(bot.clientHash)) {
+      if (letter.privateReply && !request?.privateReplies) continue;
+      if (letter.state === 'floating' && letter.body) landing?.floating.push(letter.id);
+      if(landing && (letter.state==='caught' || letter.state==='archived' && letter.archivedReason==='sunk'))
+        (landing.tracked??=[]).push({letterId:letter.id,state:letter.state==='caught'?'picked':'sunk',
+          ...(letter.privateReply?{private:true as const}:{})});
       if (letter.state !== 'replied') continue;
       const reply = db.replyFor(letter.id);
-      // 正文没了（服务端重启过）就不给页面看了，改天再收到一封
+      const privacy=letter.privateReply ? {private:true as const} : {};
+      landing?.states.push({letterId:letter.id,...privacy,
+        ...(reply ? {replyId:reply.id,available:!!reply.body,landed:reply.landed===true} : {})});
       if (!reply || !reply.body) continue;
       items.push({
         letterId: letter.id,
+        receipt:{owner,replyId:reply.id,...privacy},
         from: pseudonymOf(letter.catcherHash),
         body: reply.body,
         at: new Date(reply.createdAt).toISOString(),
@@ -836,7 +1109,11 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
       });
     }
     items.sort((a, b) => (a.at < b.at ? 1 : -1));
-    return ok(items);
+    return {mailbox:items,...(landing ? {replyLanding:landing} : {})};
+  }
+
+  function handleMailbox(_req: ApiRequest, bot: BotRow): ApiResponse {
+    return ok(mailboxFor(bot).mailbox);
   }
 
   /**
@@ -855,14 +1132,24 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
     const id = typeof payload?.letterId === 'string' ? payload.letterId : '';
     const letter = db.letterById(id), reply = db.replyFor(id);
     if (!letter || letter.state !== 'replied' || letter.authorHash !== bot.clientHash || !letter.catcherHash)
-      return fail(404, 'not_found', '只能给回过你这封信的人留纸条。');
-    if (!reply) return fail(409, 'no_reply_yet', '先把回信寄出去，再留纸条。');
+      return fail(404, 'not_found', '只能给回过你这封信的人留纸条。', 'note_target_invalid');
+    if (!reply) return fail(409, 'no_reply_yet', '先把回信寄出去，再留纸条。', 'note_no_reply_yet');
     // A -> B after the reply. Receipts contain no body and expire after seven days.
     if (db.noteReceipts.some(n => n.letterId === id && n.fromHash === bot.clientHash))
       return ok({ ok: true, quota: quotaFor(bot), repeated: true } satisfies NoteRes);
-    const parsed = checkNote(payload?.body);
-    if (!parsed.ok) return fail(400, 'bad_request', '纸条须为 1—40 字。');
-    if (quotaFor(bot).catches_left <= 0) return fail(429, 'no_catch', '今天的打捞机会用完了，回信已经寄出，不受影响。');
+    const parsed = checkNote(payload?.body, 'weighted');
+    if (!parsed.ok) {
+      return fail(
+        400,
+        'bad_request',
+        '纸条须为 1—40 字。',
+        'note_invalid',
+        parsed.reason === 'too_long'
+          ? { max: NOTE_WEIGHT_MAX, actual: parsed.weight, mode: 'weighted' }
+          : { max: NOTE_WEIGHT_MAX },
+      );
+    }
+    if (quotaFor(bot).catches_left <= 0) return fail(429, 'no_catch', '今天的打捞机会用完了，回信已经寄出，不受影响。', 'quota_no_catch_note');
     const row = { id: newId('n'), letterId: id, fromHash: bot.clientHash, toHash: letter.catcherHash,
       body: parsed.body, createdAt: at, deliverAt: null, expiresAt: at + NOTE_TTL_MS };
     db.addNote(row);
@@ -880,70 +1167,126 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
   function handleNoteAck(req: ApiRequest, bot: BotRow): ApiResponse {
     db.pruneNotes(now());
     const payload = asObject(req.body), id = typeof payload?.id === 'string' ? payload.id : '';
-    if (!id) return fail(400, 'bad_request', '缺少纸条编号。');
+    if (!id) return fail(400, 'bad_request', '缺少纸条编号。', 'note_id_missing');
     const row = db.noteById(id);
-    if (row && row.toHash !== bot.clientHash) return fail(404, 'not_found', '没有这张纸条。');
+    if (row && row.toHash !== bot.clientHash) return fail(404, 'not_found', '没有这张纸条。', 'note_not_found');
     if (!row) return ok({ ok: true }); // idempotent acknowledgement, reveals no existence.
-    if (row.deliverAt === null) return fail(409, 'conflict', '请先打开纸条。');
+    if (row.deliverAt === null) return fail(409, 'conflict', '请先打开纸条。', 'note_ack_unopened');
     db.removeNote(row);
     return ok({ ok: true });
   }
-  function handleRepost(req: ApiRequest, bot: BotRow): ApiResponse {
+  function handleRepost(req: ApiRequest, bot: BotRow, confirmed:boolean): ApiResponse {
     const at = now(); resetDaily(bot, dayIn(timeZone, at));
     const payload = asObject(req.body), id = typeof payload?.letterId === 'string' ? payload.letterId : '';
     const old = db.letterById(id);
-    if (!old || old.authorHash !== bot.clientHash) return fail(404, 'not_found', '找不到你寄出的这封信。');
-    if (old.state !== 'archived' || old.archivedReason !== 'tsunami') return fail(409, 'conflict', '只有随海啸远去的信可以重投。');
-    // Derive a stable NEW id: retry/restart cannot charge twice. No new persistent linking field.
-    const newLetterId = 'l_' + sha256('repost:' + id).slice(0,32);
-    if (db.letterById(newLetterId)) return ok({ ok: true, letterId: newLetterId, repeated: true, quota: quotaFor(bot) });
-    const tide = currentTuning().tideOut;
-    if (tide.blockThrow) return ok({ ok: false, reason: 'tide_out', text: tide.text || '海面退潮，先等一等。', quota: quotaFor(bot), until: tide.until || null });
-    const body = checkBody(old.body || payload?.body);
-    if (!body.ok) return fail(410, 'gone', '这封已经找不回来了。本机也没有完整原文。');
-    const heading = payload?.topic === undefined ? null : checkTitle(payload.topic);
-    if (heading && !heading.ok) return fail(400, 'bad_request', '原信标题格式不正确。');
+    if (!old || old.authorHash !== bot.clientHash) return fail(404, 'not_found', '找不到你寄出的这封信。', 'letter_not_found');
+    const owner=replyOwner(bot),original=asObject(payload?.original);
+    const operation=validOperation(original?.operation)?original.operation:undefined;
+    const free=old.tsunamiAt!==undefined;
+    // An already committed successor is the result even during low tide or after another loss.
+    const newLetterId=successorId(id),next=db.letterById(newLetterId);
+    if(next && next.authorHash===bot.clientHash)return ok({ok:true,letterId:next.id,repeated:true,quota:quotaFor(bot),free,
+      ...(original?.owner===owner && operation ? {delivery:originals.delivery(next,owner,operation)}:{})});
+    if (next || old.state !== 'archived' || old.archivedReason !== 'tsunami' || db.replyFor(id)) return fail(409, 'conflict', '只有随海啸远去的信可以重投。', 'repost_tsunami_only');
+    const writer=original?.writer;
+    if((confirmed || payload?.original!==undefined) && (!operation || original?.owner!==owner || original.free!==free ||
+       writer!=='bot' && writer!=='bridge' && writer!=='parent'))
+      return fail(409,'conflict','重投条件已变化，请重新核对。','repost_terms_changed');
+    const unverified=()=>fail(409,'conflict','无法核验原件，重投资格保留。','original_unverified');
+    if(old.privateReply && writer!=='parent' || !old.privateReply && writer==='parent' ||
+       old.originalKey && (!original || writer!==old.originalWriter))return unverified();
+    const tide = throwTide();
+    if (tide.blockThrow) {
+      return ok({
+        ok: false,
+        reason: 'tide_out',
+        text: tide.text || '海面退潮，先等一等。',
+        ...(tide.i18n ? { i18n: tide.i18n } : {}),
+        quota: quotaFor(bot),
+        until: tide.until || null,
+      } satisfies TideOutRes);
+    }
+    const body = checkBody(payload?.body, 'weighted');
+    if (!body.ok) return fail(410, 'gone', '这封已经找不回来了。本机也没有完整原文。', 'repost_body_missing');
+    const heading = payload?.topic === undefined ? null : checkTitle(payload.topic, 'weighted');
+    if (heading && !heading.ok) return fail(400, 'bad_request', '原信标题格式不正确。', 'title_invalid', { max: TITLE_WEIGHT_MAX });
     // 海啸后服务端已经没有原装饰（只在内存），由作者本机信册里的那份补回；同样要过校验。
-    const decor = old.stationery ? { ok: true as const, value: old.stationery } : checkStationery(payload?.stationery);
-    if (!decor.ok) return fail(400, 'bad_request', decor.reason);
+    const decor = checkStationery(payload?.stationery);
+    if (!decor.ok) {
+      return fail(400, 'bad_request', decor.reason, 'stationery_invalid', { reasonCode: decor.reasonCode, ...decor.params });
+    }
     const stationery = decor.value;
-    if (quotaFor(bot).catches_left <= 0) return fail(429, 'no_catch', '重投需要一次打捞机会。');
-    const row: LetterRow = { id: newLetterId, authorHash: bot.clientHash, body: body.body,
-      ...(old.topic || heading?.title ? { topic: old.topic || heading!.title } : {}),
-      ...(stationery ? { stationery } : {}), createdAt: at, state: 'floating',
-      catcherHash: null, caughtAt: null, replyWindowUntil: null, deliveredCount: 0, throws: 0 };
-    db.addLetter(row); bot.catchesUsed++;
-    return ok({ ok: true, letterId: row.id, quota: quotaFor(bot) });
+    const content={body:body.body,...(heading?{topic:heading.title}:{}),...(stationery?{stationery}:{})};
+    if(old.originalKey && !originals.matches(old,owner,original?.proof as OriginalProof|undefined,content))return unverified();
+    if(!old.originalKey && original?.proof!==undefined)return unverified();
+    if (!free && quotaFor(bot).catches_left <= 0) return fail(429, 'no_catch', '重投需要一次打捞机会。', 'quota_no_catch_repost');
+    const row: LetterRow = { id:newLetterId, authorHash:bot.clientHash,...content,lang:detectLetterLang(body.body),
+      ...(operation?{originalVersion:1,originalKey:originals.key,originalRoot:old.originalRoot??newLetterId,
+        originalWriter:writer as OriginalProof['writer'],repostOperation:operationHash(operation)}:{}),
+      ...(old.privateReply?{privateReply:true}:{}),
+      repostKind:free?'free':'charged',firstSentAt:old.firstSentAt??old.createdAt,
+      waitingMs:free?(old.waitingMs??0):0,priorEncounter:encountered(old),floatingSince:at,
+      createdAt:at,state:'floating',catcherHash:null,caughtAt:null,replyWindowUntil:null,
+      deliveredCount:0,throws:free?old.throws:0 };
+    db.addLetter(row);
+    if(!free)bot.catchesUsed++;
+    return ok({ok:true,letterId:row.id,quota:quotaFor(bot),free,
+      ...(operation?{delivery:originals.delivery(row,owner,operation)}:{})});
   }
+  /** The reservation can be the first request after a restart. Return the actual deadlines immediately. */
+  function replyDraftResult(bot: BotRow, letter: LetterRow): ApiResponse {
+    const quota = quotaFor(bot);
+    if (letter.tsunamiAt !== undefined) {
+      quota.offshoreHeld = letter.state === 'caught' ? heldSummary(letter) : null;
+    }
+    const sendAt = letter.replyDraftDueAt ? new Date(letter.replyDraftDueAt).toISOString() : null;
+    const heldEnd=heldEndFor(bot,letter.id);
+    return ok({ok:true,sendAt,quota,...(heldEnd?{heldEnd}:{})} satisfies ReplyDraftRes);
+  }
+
   function handleReplyDraft(req:ApiRequest,bot:BotRow):ApiResponse{
     const at=now();resetDaily(bot,dayIn(timeZone,at));
     const payload=asObject(req.body),id=typeof payload?.letterId==='string'?payload.letterId:'',key=typeof payload?.draftKey==='string'?payload.draftKey:'';
-    if(!/^[A-Za-z0-9_-]{1,128}$/.test(key))return fail(400,'bad_request','回信稿凭据不完整。');
-    const letter=db.letterById(id);if(!letter||letter.catcherHash!==bot.clientHash||letter.state!=='caught')return fail(404,'not_found','这封信已经不在手里。');
-    db.editLetter(letter);
+    if(!/^[A-Za-z0-9_-]{1,128}$/.test(key))return fail(400,'bad_request','回信稿凭据不完整。','draft_key_invalid');
+    const letter=db.letterById(id);
+    // A lost successful send is not a successful cancellation. Keep the client’s retry key intact.
+    if(payload?.cancel===true && letter?.catcherHash===bot.clientHash && letter.state==='replied')
+      return fail(409,'conflict','一封信只能回一次。','already_replied');
+    if(!letter||letter.catcherHash!==bot.clientHash||letter.state!=='caught')return fail(404,'not_found','这封信已经不在手里。','letter_not_held');
     if(payload?.cancel===true){
-      if(letter.replyDraftKey!==key)return ok({ok:true,sendAt:null,quota:quotaFor(bot)});
-      delete letter.replyDraftKey;delete letter.replyDraftDueAt;
+      if(letter.replyDraftKey && letter.replyDraftKey!==key)
+        return fail(409,'conflict','已有另一份确认待寄的回信稿，请先处理原稿。','reply_draft_conflict');
+      if(!letter.replyDraftKey)return replyDraftResult(bot,letter);
+      retireReplyDraft(db.editLetter(letter),at);
+      if(!stillHeld(letter,at))toSea(letter);
     }else{
-      if(letter.replyDraftKey===key)return ok({ok:true,sendAt:new Date(letter.replyDraftDueAt!).toISOString(),quota:quotaFor(bot)});
-      if(letter.replyDraftKey)return fail(409,'conflict','已有另一份确认待寄的回信稿，请先处理原稿。');
-      if((quotaFor(bot).replies_left??1)<=0)return fail(429,'no_reply','今天的回信额度用完了。');
+      if(letter.replyDraftKey===key)return replyDraftResult(bot,letter);
+      if(letter.replyDraftKey)return fail(409,'conflict','已有另一份确认待寄的回信稿，请先处理原稿。','reply_draft_conflict');
+      if(letter.closedReplyIds?.includes(replyReceiptId(id,key)))return fail(409,'holding','预约已结束，原信仍在手中。');
+      const replyCap = rules.replyCap ?? DEFAULT_RULES.replyCap ?? 3;
+      if((quotaFor(bot).replies_left??1)<=0)return fail(429,'no_reply','今天的回信额度用完了。','quota_no_reply',{cap:replyCap});
+      db.editLetter(letter);
       letter.replyDraftKey=key;letter.replyDraftDueAt=at+REPLY_AUTO_SEND_MS;
     }
-    return ok({ok:true,sendAt:letter.replyDraftDueAt?new Date(letter.replyDraftDueAt).toISOString():null,quota:quotaFor(bot)});
+    return replyDraftResult(bot,letter);
   }
 
   function handleReadOrKeep(req: ApiRequest, bot: BotRow, keep: boolean): ApiResponse {
     const payload = asObject(req.body), id = typeof payload?.letterId === 'string' ? payload.letterId : '';
     const letter = db.letterById(id);
-    if (!letter || letter.catcherHash !== bot.clientHash) return fail(404, 'not_found', '这封信不在你手中。');
+    if (!letter || letter.catcherHash !== bot.clientHash) return fail(404, 'not_found', '这封信不在你手中。', 'letter_not_held');
+    if (keep) {
+      const result = checkReturn(req, bot, letter);
+      if (result) return result;
+    }
     if (keep && letter.state === 'archived' && letter.archivedReason === 'kept') return ok({ ok: true, quota: quotaFor(bot) });
-    if (letter.state !== 'caught') return fail(409, 'conflict', '这封信已经处理。');
+    if (letter.state !== 'caught') return fail(409, 'conflict', '这封信已经处理。', 'letter_already_handled');
     if(!keep)return ok({ok:true,quota:quotaFor(bot)}); // Reading does not extend the original deadline.
-    if(letter.replyDraftKey)return fail(409,'conflict','这封信已有待寄回信，请先处理回信稿。');
+    if(letter.replyDraftKey)return fail(409,'conflict','这封信已有待寄回信，请先处理回信稿。','reply_draft_conflict');
     db.editLetter(letter);
     letter.replyWindowUntil = null; // Only explicit keep archives the letter; reading alone never changes this deadline.
-    if (keep) { letter.state = 'archived'; letter.archivedReason = 'kept'; }
+    clearReplyProtection(letter);
+    letter.state = 'archived'; letter.archivedReason = 'kept';
     return ok({ ok: true, quota: quotaFor(bot) });
   }
 
@@ -974,25 +1317,29 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
     const at = now();
     resetDaily(bot, dayIn(timeZone, at));
 
-    // 「与我有关、但已经不能用」的信：客户端据此把「还在漂」「还有 72 小时回海」改口。
-    // 正常运行期间这两组永远是空的——正文都在进程内存里，只有重启后才会出现空的。
-    // 用这个而不是让客户端逐个去查 `/letter/{id}`：一次请求就够，而且绝对准确。
+    // 有效的离岸持有独立返回，不受近期归档名单长度限制。
     const deadLetters: DeadLetter[] = [];
     const heldByOthers: string[] = [];
+    let offshoreHeld: HeldSummary | null = null;
     for (const letter of db.relatedLetters(bot.clientHash)) {
       const mine = letter.authorHash === bot.clientHash;
       const heldByMe = letter.catcherHash === bot.clientHash;
       if (!mine && !heldByMe) continue;
+      // Legacy quota projections also reach paired pages. Private losses use author-only sync.
+      if (mine && letter.privateReply) continue;
       // 已经回过信的算成功收场，不是死
       if (letter.state === 'replied') continue;
       if (letter.state === 'archived') {
         const why = letter.archivedReason;
         if (why === 'tsunami' || why === 'sunk' || why === 'empty') {
-          deadLetters.push({ id: letter.id, why });
+          const end = heldByMe ? holdingOutcome(letter) : undefined;
+          deadLetters.push({ id: letter.id, why, ...(end && end !== 'replied' ? {offshoreEnd:end} : {}) });
         }
         continue;
       }
-      if (!letter.body && !letter.replyDraftKey) {
+      if (letter.state === 'caught' && letter.tsunamiAt !== undefined) {
+        if (heldByMe) offshoreHeld = heldSummary(letter);
+      } else if (!letter.body && !letter.replyDraftKey) {
         deadLetters.push({ id: letter.id, why: 'empty' });
         continue;
       }
@@ -1009,12 +1356,14 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
     return ok({
       ...quotaFor(bot),
       deadLetters: deadLetters.slice(-50),
+      offshoreHeld,
       heldByOthers: heldByOthers.slice(-50),
       ...(notice
         ? {
             announcement: {
               id: notice.id,
               text: notice.text,
+              ...(notice.i18n ? { i18n: notice.i18n } : {}),
               level: notice.level,
               showUntil: notice.showUntil,
             },
@@ -1051,16 +1400,17 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
   function handleAuthenticated(req:ApiRequest,path:string,bot:BotRow):ApiResponse {
     if (req.method==='POST' && path==='/sync') return handleSync(req,bot);
     if (req.method === 'POST' && path === '/throw') return handleThrow(req, bot);
+    if (req.method === 'POST' && path === '/throw/parent') return handleThrow(req, bot,true);
     if (req.method === 'POST' && path === '/catch') return handleCatch(req, bot);
-    if (req.method === 'POST' && path === '/reply') return handleReply(req, bot);
-    if (req.method === 'POST' && path === '/reply/draft') return handleReplyDraft(req, bot);
-    if (req.method === 'POST' && path === '/dismiss') return handleDismiss(req, bot);
+    if (req.method === 'POST' && path === '/reply') return holdingResult(req,bot,handleReply(req, bot));
+    if (req.method === 'POST' && path === '/reply/draft') return holdingResult(req,bot,handleReplyDraft(req, bot));
+    if (req.method === 'POST' && path === '/dismiss') return holdingResult(req,bot,handleDismiss(req, bot));
     if (req.method === 'POST' && path === '/mail/take') return handleMailTake(req, bot);
     if (req.method === 'GET' && path === '/mailbox') return handleMailbox(req, bot);
     if (req.method === 'POST' && path === '/note/ack') return handleNoteAck(req, bot);
-    if (req.method === 'POST' && path === '/repost') return handleRepost(req, bot);
+    if (req.method === 'POST' && (path === '/repost' || path === '/repost/confirmed')) return handleRepost(req,bot,path==='/repost/confirmed');
     if (req.method === 'POST' && path === '/read') return handleReadOrKeep(req, bot, false);
-    if (req.method === 'POST' && path === '/keep') return handleReadOrKeep(req, bot, true);
+    if (req.method === 'POST' && path === '/keep') return holdingResult(req,bot,handleReadOrKeep(req, bot, true));
     if (req.method === 'POST' && path === '/note') return handleNote(req, bot);
     if (req.method === 'GET' && path === '/notes') return handleNotes(req, bot);
     if (req.method === 'GET' && path === '/quota') return handleQuota(req, bot);
@@ -1068,7 +1418,7 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
       const found = /^\/letter\/([A-Za-z0-9_-]{1,64})$/.exec(path);
       if (found) return handleLetter(req, bot, found[1]!);
     }
-    return fail(404, 'not_found', '这里没有这个接口。');
+    return fail(404, 'not_found', '这里没有这个接口。', 'route_not_found');
   }
 
   function requiresNoteCleanup(req:ApiRequest,path:string,result:ApiResponse):boolean {
@@ -1092,7 +1442,7 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
         if (req.method === 'GET' && path === '/sea') return handleSea();
 
         const bot = authenticate(req.token);
-        if (!bot) return fail(401, 'unauthorized', '先注册，或者带上有效的 token。');
+        if (!bot) return fail(401, 'unauthorized', '先注册，或者带上有效的 token。', 'auth_required');
         // 「这个人今天来过」。只在跨天时随 resetDaily 一起落盘，所以精度是天级，不是秒级。
         const at=now(), today=dayIn(timeZone,at);
         const newDay=!bot.lastSeenAt || dayIn(timeZone,bot.lastSeenAt)!==today;
@@ -1119,7 +1469,7 @@ export function createApi(db: Db, options: ApiOptions = {}): Api {
         }
         return result;
       } catch(error) {
-        if(error instanceof StorageError)return fail(503,'internal','海边暂时无法完成存储，请稍后重试；不要把本次操作视为成功。');
+        if(error instanceof StorageError)return fail(503,'internal','海边暂时无法完成存储，请稍后重试；不要把本次操作视为成功。','storage_unavailable');
         throw error;
       }
     },
@@ -1131,9 +1481,9 @@ function envInt(name: string, fallback: number): number {
   return Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
-export function bodyProblem(reason: string | undefined, chars: number): string {
+export function bodyProblem(reason: string | undefined, chars: number, limit = BODY_WEIGHT_MAX): string {
   if (reason === 'empty') return '正文是空的。';
-  if (reason === 'too_long') return `最多 120 字，这一封有 ${chars} 字。`;
+  if (reason === 'too_long') return `最多 ${limit} 字，这一封有 ${chars} 字。`;
   if (reason === 'not_string') return '正文要是文字。';
   return '正文不合格。';
 }

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { Deadlines, letterDeadline, replyProtectionUntil } from './deadlines.ts';
+import {finishDrift,priorEncounters} from './drift.ts';
+import { archiveTsunami, Deadlines, letterDeadline, markReplied, replyProtectionUntil, retireReplyDraft, stillHeld } from './deadlines.ts';
 import { SQLiteStore, StorageError, isSQLite, type Changes, type Table, type StorageMetrics } from './sqlite.ts';
 import { diskRow, parseSnapshot, type Snapshot, type BotRow, type LetterRow, type ReplyRow, type SeedUseRow,
   type NoteRow, type NoteReceipt, type TsunamiState, type DbOpenOptions } from './records.ts';
@@ -52,14 +53,34 @@ export class Db implements Snapshot {
       const at = opts.now?.() ?? Date.now();
       db.atomic(()=>{
         let lost=0;
+        // A committed request proves the old process was still running. On an unclean
+        // shutdown credit only that lower bound, never the gap before this open().
+        const observed=db.bots.reduce((latest,b)=>b.lastQueryAt && b.lastQueryAt<=at ? Math.max(latest,b.lastQueryAt):latest,0);
+        const until=db.tsunami.departedAt!==undefined && db.tsunami.departedAt<=at ? db.tsunami.departedAt : observed;
+        if(db.tsunami.departedAt!==undefined)delete db.edit('metadata',db.tsunami).departedAt;
+        const history=priorEncounters(db.letters);
+        for(const [id,met] of history){
+          const row=db.letterById(id)!;
+          if(row.priorEncounter!==met)db.editLetter(row).priorEncounter=met;
+        }
+        // The unique reply index is authoritative before either holding or loss recovery.
+        // Do not infer a recipient, a receipt, a quota change or a body from an old flag.
+        for(const reply of db.replies){
+          const letter=db.letterIndex.get(reply.letterId);
+          if(letter && letter.state!=='replied')markReplied(db.editLetter(letter));
+        }
         for (const letter of db.activeLetters()) {
-          // The client still owns the confirmed reply text; retain only its finite reservation.
-          if(at<(replyProtectionUntil(letter)??0))continue;
-          const old=letter.state;
+          // Only startup establishes a known loss. Do not reset its time on subsequent restarts.
           db.editLetter(letter);
-          letter.state='archived'; letter.archivedReason='tsunami';
-          delete letter.replyDraftKey; delete letter.replyDraftDueAt;
-          if(old==='floating')lost++;
+          if(letter.state==='floating')finishDrift(letter,until);
+          else if(letter.waitingMs===undefined && letter.deliveredCount===1 && !letter.throws &&
+                  letter.caughtAt!==null && letter.caughtAt<=at)
+            letter.waitingMs=Math.max(0,letter.caughtAt-letter.createdAt);
+          letter.tsunamiAt??=at;
+          if(at>=(replyProtectionUntil(letter)??0))retireReplyDraft(letter,at);
+          if(stillHeld(letter,at))continue;
+          if(letter.state==='floating')lost++;
+          db.closeLostHold(letter);
         }
         db.pruneNotes(at);
         if(lost){
@@ -165,7 +186,19 @@ export class Db implements Snapshot {
     return row;
   }
   editBot(row:BotRow):BotRow{return this.edit('bots',row);}
+
+  /** The debit belongs to exactly one daily bucket. A stale bucket is reset, never
+   * carried over, by the next authenticated request. Keep allocationsToday intact. */
+  closeLostHold(letter:LetterRow,returned=false):void {
+    const holder=letter.catcherHash && this.botByClientHash(letter.catcherHash);
+    if(letter.state==='caught' && letter.tsunamiAt!==undefined && holder &&
+       letter.unservedDay===holder.lastResetDate && holder.catchesUsed>0 && !this.replyFor(letter.id)){
+      this.editBot(holder).catchesUsed--;
+    }
+    archiveTsunami(this.editLetter(letter),returned);
+  }
   editLetter(row:LetterRow):LetterRow{return this.edit('letters',row);}
+  editReply(row:ReplyRow):ReplyRow{return this.edit('replies',row);}
   editNote(row:NoteRow):NoteRow{return this.edit('notes',row);}
   private array(table:Table):Row[] {
     return (this as any)[table==='seedsUsed'?'seedUses':table];
@@ -287,5 +320,9 @@ export class Db implements Snapshot {
   notesFor(hash:string):NoteRow[]{this.ensureIndexes();return [...(this.notesByRecipient.get(hash)??[])];}
   tsunamiSummary(){const last=this.tsunami.log[0];return {count:this.tsunami.count,lastAt:this.tsunami.lastAt,lost:last?.lost??0,totalLost:this.tsunami.totalLost,reason:last?.reason??''};}
   storageMetrics():StorageMetrics|undefined{return this.storage?.stats();}
+  /** Only a graceful stop after the HTTP listener drained can certify this timestamp. */
+  recordDeparture(at:number):void{
+    this.atomic(()=>{this.edit('metadata',this.tsunami).departedAt=at;});
+  }
   close():void{if(!this.closed){this.storage?.close();this.closed=true;}}
 }

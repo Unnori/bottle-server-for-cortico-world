@@ -85,14 +85,14 @@ afterEach(() => {
 });
 
 describe('A. 改参数立刻影响新捞到的信', () => {
-  it('默认 72 小时', () => {
+  it('新版默认 24 小时', () => {
     const h = rig();
     const me = h.token('me');
     seedLetter(h);
     const res = h.catchAs(me);
     if (res.empty) throw new Error('应该捞到');
     const span = Date.parse(res.windowUntil!) - h.clock.t;
-    expect(span).toBe(72 * HOUR);
+    expect(span).toBe(24 * HOUR);
   });
 
   it('调到 24 小时后，新捞到的信窗口就是 24 小时', () => {
@@ -173,7 +173,7 @@ describe('C. 写坏了要退回默认，不能把海搞挂', () => {
     expect(makeTuningReader(file).current().replyWindowHours).toBe(24);
   });
 
-  it('缺省时用默认值 72', async () => {
+  it('缺省时用默认值 24', async () => {
     const { writeFileSync, mkdtempSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
@@ -181,6 +181,6 @@ describe('C. 写坏了要退回默认，不能把海搞挂', () => {
     const file = join(dir, 'tuning.json');
 
     writeFileSync(file, JSON.stringify({}), 'utf8');
-    expect(makeTuningReader(file).current().replyWindowHours).toBe(72);
+    expect(makeTuningReader(file).current().replyWindowHours).toBe(24);
   });
 });
